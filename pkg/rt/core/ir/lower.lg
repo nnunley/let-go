@@ -91,6 +91,7 @@
            ;; Exact junk each pred reported per target (nil = none yet);
            ;; disagreement aborts lowering — see record-block-junk!.
            :block-junk-seen {}
+           :const-index {}
            :current-block 0})))
 
 ;; Field accessors that read the atom — keep call sites tidy.
@@ -106,6 +107,21 @@
   (when-let [pos (get (:value-stack-pos @l) nid)]
     (when (= (get (:value-stack-block @l) nid) (:current-block @l))
       pos)))
+
+(defn- const-index! [l nid aux]
+  "Interned const index for nid, computed once and memoized.
+
+   Both emission sites (body emission and the cheap re-emit fallback in
+   materialize!) route through here. Interning per emission is wrong for a
+   :fn-template const: template-value lowers the inner fn and wraps it with
+   chunk->fn, yielding a fresh callable each call, so N uses would produce N
+   distinct function objects — identity comparison between two locals bound
+   to the same fn then fails. Memoizing by nid means every emission of that
+   node loads the SAME interned value."
+  (or (get (:const-index @l) nid)
+      (let [idx (ir/chunk-intern-const (chunk-of l) (template-value aux))]
+        (swap! l assoc-in [:const-index nid] idx)
+        idx)))
 
 (defn- set-block-ip! [l bid ip]
   (swap! l update :block-ips (fn [v] (assoc v bid ip))))
@@ -488,7 +504,7 @@
 
 (defn- emit-load! [l nid op aux]
   (let [arg (case op
-              :const (ir/chunk-intern-const (chunk-of l) (template-value aux))
+              :const (const-index! l nid aux)
               :load-var (ir/chunk-intern-const (chunk-of l) aux)
               :load-arg (int aux)
               :load-closed (int aux)

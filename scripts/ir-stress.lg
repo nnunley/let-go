@@ -62,6 +62,7 @@
 (require 'ir.build)
 (require 'ir.lower-go)
 (require 'ir.coverage)
+(require 'ir.direct)
 
 (defn- usage-and-exit [msg]
   (println (str "ir-stress: " msg))
@@ -108,9 +109,10 @@
     (cond
       (or (nil? v) (= v "") (= v "lower-go")) :lower-go
       (= v "lower")                           :lower
+      (= v "direct")                          :direct
       (= v "ir-compile")                      :ir-compile
       :else (usage-and-exit
-              (str "LG_STRESS_BACKEND must be 'lower-go', 'lower', or 'ir-compile', got: " v)))))
+              (str "LG_STRESS_BACKEND must be 'lower-go', 'lower', 'direct', or 'ir-compile', got: " v)))))
 
 (def measurement-mode
   (if corpus-mode?
@@ -119,6 +121,7 @@
       (cond
         (= m "lower-go")   :lower-go
         (= m "lower")      :lower
+        (= m "direct")     :direct
         (= m "ir-compile") :ir-compile
         (= m "trace")      :trace
         :else (usage-and-exit (str "<mode> must be 'corpus', 'ir-compile', 'lower', 'lower-go', or 'trace', got: " m))))))
@@ -462,6 +465,22 @@
       (ir.coverage/classify-bytecode-result (ir.passes.pipeline/compile-form form)))
     (catch e (ir.coverage/classify-error e))))
 
+(defn try-direct [form]
+  "Run form through the IR-DIRECT path: build IR, then ask ir.direct whether
+   it can execute every op and terminator in it.
+
+   This is a reachability check, not an execution — corpus functions want real
+   arguments and have side effects, so we measure the same thing the lowering
+   backends measure: can the backend handle this shape. The comparison that
+   matters is against :lower (the bytecode path), because direct execution
+   cannot produce the :lower/not-on-stack class AT ALL — there is no stack
+   depth to reconstruct, so those failures are unrepresentable rather than
+   fixed. Any gap here is a missing op case, which is ordinary work."
+  (try
+    (let [built (ir.build/build-fn form)]
+      (ir.direct/check-fn built))
+    (catch e (ir.coverage/classify-error e))))
+
 (defn trace-one-defn [form]
   "Drill into one defn: time each pipeline stage and capture the per-pass
    trace from ir.passes.trace/optimize-fn-traced. Returns a map:
@@ -603,6 +622,7 @@
   (let [thunk (cond
                 (= measurement-mode :lower-go) (fn [] (try-lower-go form))
                 (= measurement-mode :lower)    (fn [] (try-lower-bytecode form))
+                (= measurement-mode :direct)   (fn [] (try-direct form))
                 :else
                 ;; *ir-compile*/*ir-compile-strict* are bound OUTSIDE this thunk
                 ;; (around try-with-timeout, below) — NOT here. try-with-timeout

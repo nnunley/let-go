@@ -1,0 +1,435 @@
+;; ir.direct — execute indexed-RPN IR directly, without lowering to a stack.
+;;
+;; SPIKE. The premise, from fmpl: the IR is already indexed — :insts is a
+;; vector indexed by InstId and every operand in :refs is an InstId — so an
+;; interpreter can read operands BY INDEX and never needs a stack discipline
+;; at all. `vals` here is fmpl's `values: Vec<Value>`: slot i holds the result
+;; of instruction i.
+;;
+;; What this sidesteps, by construction rather than by fixing:
+;;   - :lower/not-on-stack/* (535 corpus failures) — there is no stack depth
+;;     to reconstruct, so a value defined in another block or displaced by an
+;;     earlier operand simply is not a problem that can arise.
+;;   - the DUP_NTH shuffle and its junk-below (fib 23 insts vs 18) — reading
+;;     a value twice is two index reads, not a copy.
+;;   - phi/block-arg threading — a branch writes the target's params by index
+;;     before jumping, which is "both predecessors write the same slot".
+;;
+;; Written in .lg deliberately: the AOT path (lower-go, 99.5% corpus coverage)
+;; can lower this to native Go, so the fast VM is generated from the same
+;; source the interpreted one runs. Correctness first here; the op set is the
+;; minimum for the ratchet fixtures (fib, loop/recur sum), not the full set.
+
+(ns ir.direct
+  (:require
+   [ir.data]))
+
+;; Accessors inlined from ir.data on purpose. `ir/op`, `ir/refs` and `ir/aux`
+;; are one-line indexed reads, but they live in another NAMESPACE, and gogen's
+;; direct-call lowering is intra-ns only — so AOT-lowered code reaches them via
+;; `ec.Invoke(rt.CachedVarFn(...), []vm.Value{...})`: a var deref, a slice
+;; allocation and a dynamic invoke, PER INSTRUCTION, in the hottest loop we
+;; have. Defining them here makes the same reads intra-ns and direct-callable.
+;; If cross-package direct calls land (*cross-pkg-registry*/
+;; *emit-exported-wrappers*), these can go back to the ir/* originals.
+(defn- d-op    [nid f] (nth (nth (:insts @f) nid) 0))
+(defn- d-refs  [nid f] (nth (nth (:insts @f) nid) 1))
+(defn- d-aux   [nid f] (nth (nth (:insts @f) nid) 2))
+(defn- d-binsts [bid f] (:insts (nth (:blocks @f) bid)))
+(defn- d-bterm  [bid f] (:term  (nth (:blocks @f) bid)))
+(defn- d-bparams [bid f] (:params (nth (:blocks @f) bid)))
+
+(def ^:dynamic *max-steps*
+  "Runaway guard for the spike — a malformed IR shouldn't hang a test run."
+  10000000)
+
+;; The op set this evaluator understands. Kept as data, not buried in the
+;; cond, so `check-fn` can answer "could the direct VM run this?" statically —
+;; which is what the corpus census needs. It cannot EXECUTE arbitrary corpus
+;; functions (they want real arguments and have side effects), so coverage is
+;; measured the same way the lowering backends measure it: can every op and
+;; terminator in the function be handled.
+(def binary-ops #{:add :sub :mul :lt :gt :lte :gte :eq :div :quot :rem :mod
+                  :bit-and :bit-or :bit-xor :bit-and-not :bit-shift-left
+                  :bit-shift-right :unsigned-bit-shift-right})
+(def unary-ops  #{:inc :dec :not :bit-not})
+(def nullary-ops #{:const :load-arg :load-var :block-arg :load-closed})
+(def value-ops  (into (into (into nullary-ops unary-ops) binary-ops)
+                      #{:call :set-var :def :make-closure :push-closed :try}))
+(def terminator-ops #{:return :branch :branch-if :tail-call})
+
+(defn unsupported-ops
+  "Every op in f this evaluator cannot handle, as a set. Empty = runnable."
+  [f]
+  (reduce
+    (fn [acc bid]
+      (let [acc (reduce (fn [a nid]
+                          (let [o (d-op nid f)]
+                            (if (contains? value-ops o) a (conj a o))))
+                        acc (d-binsts bid f))
+            t   (d-bterm bid f)
+            to  (when t (d-op t f))]
+        (if (and to (not (contains? terminator-ops to)))
+          (conj acc to)
+          acc)))
+    #{} (ir/blocks f)))
+
+(defn check-fn
+  "Throw naming the first unsupported op, or return :ok. The census entry
+   point — mirrors what try-lower-go/try-lower-bytecode report."
+  [f]
+  (let [bad (unsupported-ops f)]
+    (if (empty? bad)
+      :ok
+      (throw (str "ir/direct: unsupported op for direct execution: "
+                  (first (seq bad)))))))
+
+(defn- bitop
+  "Bitwise binary ops, split out of binop.
+
+   Same size-gating reason as eval-inst-rare: gogen emits native direct calls
+   only for small functions, and binop's full 19-arm cond was large enough to
+   get none — so every arithmetic op in the interpreter paid a trampoline.
+   The bitwise arms are the rare half, so they move out and the hot
+   arithmetic/comparison arms stay."
+  [op a b]
+  (cond
+    (= op :bit-and) (bit-and a b)
+    (= op :bit-or)  (bit-or a b)
+    (= op :bit-xor) (bit-xor a b)
+    (= op :bit-and-not) (bit-and-not a b)
+    (= op :bit-shift-left)  (bit-shift-left a b)
+    (= op :bit-shift-right) (bit-shift-right a b)
+    (= op :unsigned-bit-shift-right) (unsigned-bit-shift-right a b)
+    :else       (throw (str "ir.direct: unsupported binary op " op))))
+
+(defn- binop [op a b]
+  (cond
+    (= op :add) (+ a b)
+    (= op :sub) (- a b)
+    (= op :mul) (* a b)
+    (= op :lt)  (< a b)
+    (= op :gt)  (> a b)
+    (= op :lte) (<= a b)
+    (= op :gte) (>= a b)
+    (= op :eq)  (= a b)
+    (= op :div) (/ a b)
+    (= op :quot) (quot a b)
+    (= op :rem) (rem a b)
+    (= op :mod) (mod a b)
+    :else       (bitop op a b)))
+
+(declare eval-closed)
+(declare arity-checked)
+
+;; Closures are VALUES here, never mutated. build.lg's emit-template-closure
+;; threads them — `:make-closure` produces one and each `:push-closed` refs the
+;; PREVIOUS result and yields a new InstId — so appending a capture is a pure
+;; update, not a struct mutation. (A stack VM needs the mutating
+;; MAKE_CLOSURE + N×PUSH_CLOSEDOVER dance only because it must build the thing
+;; incrementally on the stack; reading captures by index needs no such
+;; encoding.) Capturing `(get vals nid)` also snapshots the VALUE at capture
+;; time, so a later write to that slot cannot leak into an existing closure.
+(defn- template? [v]
+  (and (map? v) (= :fn-template (:kind v))))
+
+(defn- ir-closure
+  "A closure the HOST can call. Representing it as a bare map would make it
+   uncallable outside the interpreter — `(g 5)` on a map is a key lookup, not
+   an invocation — so the value is a real fn, with the template and captures
+   carried in metadata so :push-closed can extend it."
+  [tmpl caps]
+  ;; arity-checked, not a bare (fn [& as] …): a closure is as much a callable
+  ;; as a top-level defn, so it owes callers the same arity contract. The
+  ;; captures ride along unchanged — enforcement wraps the call, it does not
+  ;; touch the closed-over environment.
+  (with-meta (arity-checked (:fn tmpl) caps)
+             {:ir-template tmpl :ir-captures caps}))
+
+(defn- ir-closure? [v] (some? (:ir-template (meta v))))
+
+(defn- invoke-value
+  "Call either a host fn or one of our IR closures. `:try` and `:call` share
+   this so exception regions and ordinary calls cannot diverge — build.lg
+   models try/catch regions AS closures (see build-try), which is why one
+   invoke path serves both."
+  [callee argv]
+  (if (template? callee)
+    ;; A capture-free fn* is emitted as the bare :const template (build.lg
+    ;; skips :make-closure when there is nothing to capture), so it arrives
+    ;; here unwrapped.
+    (eval-closed (:fn callee) (vec argv) [])
+    (apply callee argv)))
+
+(defn- eval-inst-rare
+  "The low-frequency instruction arms, split out of eval-inst.
+
+   These execute rarely but account for most of eval-inst's body. Keeping the
+   hot dispatcher small measures better: with them inlined, fib/sumloop run
+   ~4-16% more allocations. That is ordinary code locality — fewer branches on
+   the path every instruction takes — NOT a lowering-gate workaround. (It was
+   originally added as one, before lower_go's *direct-calls-disabled?* was
+   narrowed to spare runtime-guarded natives; with that fixed, a merged
+   eval-inst does receive its native direct calls, it is simply slower.)"
+  [op aux rs a0 a1 vals]
+  (cond
+    ;; set-var: Refs[0]=var (a *vm.Var object), Refs[1]=value.
+    ;; Sets the var's root and returns the var. Matches bytecode OP_SET_VAR.
+    (= op :set-var)
+    (let [var-obj a0
+          val     a1]
+      (alter-var-root var-obj (constantly val))
+      var-obj)
+    ;; def: Refs[0]=var. With optional Refs[1]=value, sets the var's root.
+    ;; 1-arg form (forward declaration) just returns the var.
+    ;; 2-arg form (def with value) sets the root and returns the var.
+    (= op :def)
+    (let [var-obj a0]
+      (if (= 2 (count rs))
+        (let [val a1]
+          (alter-var-root var-obj (constantly val))
+          var-obj)
+        var-obj))
+    ;; make-closure: Refs[0]=the :const fn-template. Start an empty capture
+    ;; vector; the :push-closed chain fills it.
+    (= op :make-closure)
+    (ir-closure a0 [])
+    ;; push-closed: Refs[0]=closure-so-far, Refs[1]=captured value. Returns a
+    ;; NEW closure with the value appended — build.lg threads the result into
+    ;; the next push, so nothing needs mutating.
+    (= op :push-closed)
+    (let [cls a0
+          m   (meta cls)]
+      (ir-closure (:ir-template m) (conj (:ir-captures m) a1)))
+    ;; try: Refs[0]=body-fn, Refs[1..]=handler-fn (if aux.has-handler),
+    ;;      finally-fn (if aux.has-finally). Executes body, catches exception,
+    ;;      and runs handlers accordingly. Uses eval-fn recursively to invoke
+    ;;      the body/handler/finally (which are IR functions).
+    (= op :try)
+    (let [{:keys [has-handler has-finally]} aux
+          body-fn (get vals (nth rs 0))
+          handler-fn (when has-handler (get vals (nth rs 1)))
+          finally-fn (if has-handler
+                       (when has-finally (get vals (nth rs 2)))
+                       (when has-finally (get vals (nth rs 1))))]
+      (try
+        (let [result (invoke-value body-fn [])]
+          (when finally-fn (invoke-value finally-fn []))
+          result)
+        (catch e
+          (when-not handler-fn (throw e))
+          (let [result (invoke-value handler-fn [e])]
+            (when finally-fn (invoke-value finally-fn []))
+            result))))    :else (throw (str "ir.direct: eval-inst-rare got non-rare op " op))))
+
+(defn- eval-inst
+  "Compute one instruction's value from its operands, read BY INDEX out of
+   vals. Returns the value; the caller stores it at this inst's own index."
+  [itbl vals args closed nid]
+  ;; One inst fetch, no per-instruction closures.
+  ;;
+  ;; d-op/d-refs/d-aux each re-walk (nth (nth (:insts @f) nid) k) — three
+  ;; derefs and three map lookups where one suffices. And arg0/arg1 were
+  ;; (fn [] …) thunks, i.e. TWO closure allocations on every instruction
+  ;; executed; at ~13 instructions per fib call that alone is 26 allocs per
+  ;; call. Operands are bound eagerly instead, guarded by the ref count so an
+  ;; op with fewer operands never indexes past its refs.
+  ;; `insts` arrives already resolved. Deriving it here as (:insts @f) cost an
+  ;; atom deref plus a keyword lookup PER INSTRUCTION, and both lower to
+  ;; trampolines — ec.Invoke + a []vm.Value allocation each — for a value that
+  ;; is constant across the whole call. Hoisting it into eval-closed also gives
+  ;; typeinfer a vector-typed binding, which is what lets `nth` resolve to a
+  ;; native direct call instead of falling back (the same reason count/vec
+  ;; direct-call in arity-checked but not here).
+  (let [inst (nth itbl nid)
+        op   (nth inst 0)
+        rs   (nth inst 1)
+        aux  (nth inst 2)
+        nrs  (count rs)
+        a0   (when (> nrs 0) (get vals (nth rs 0)))
+        a1   (when (> nrs 1) (get vals (nth rs 1)))]
+    (cond
+      ;; Hottest ops FIRST, as explicit identity tests.
+      ;;
+      ;; These used to fall through to :else, paying a failed equality test
+      ;; against every other arm on the way (15 of them) before reaching
+      ;; binop's own linear chain. CPU profiling put ~20% of runtime in
+      ;; valueEquals/identityEqShortCircuit for exactly that; it is invisible
+      ;; in allocation profiles because keyword comparison allocates nothing.
+      ;;
+      ;; NOT (contains? binary-ops op): a keyword set lookup hashes the
+      ;; keyword's characters (vm.hashUnencodedChars + mapaccess1_faststr
+      ;; measured ~10% of samples), which costs more than the scan it saves.
+      ;; Three explicit comparisons cover the arithmetic/comparison ops that
+      ;; dominate real loop bodies; the rest still reach binop via :else.
+      (= op :add)       (binop op a0 a1)
+      (= op :sub)       (binop op a0 a1)
+      (= op :lt)        (binop op a0 a1)
+      (= op :const)     aux
+      (= op :load-arg)  (nth args (int aux))
+      (= op :load-var)  (deref (resolve (symbol aux)))
+      (= op :inc)       (inc a0)
+      (= op :dec)       (dec a0)
+      (= op :not)       (not a0)
+      (= op :bit-not)   (bit-not a0)
+      ;; A block param already holds the value a predecessor wrote before
+      ;; branching — nothing to compute.
+      (= op :block-arg) (get vals nid)
+      (= op :call)
+      (let [callee (get vals (nth rs 0))
+            argv   (map (fn [r] (get vals r)) (rest rs))]
+        (invoke-value callee argv))
+      ;; load-closed: a captured value, read by index out of this closure's
+      ;; capture vector — the same index-addressing as everything else.
+      (= op :load-closed) (nth closed (int aux))
+      (or (= op :set-var) (= op :def) (= op :make-closure)
+          (= op :push-closed) (= op :try))
+      (eval-inst-rare op aux rs a0 a1 vals)
+      :else (binop op a0 a1))))
+
+(defn- write-target-args!
+  "Branch-edge value passing: evaluate the edge's args and write them into the
+   TARGET block's param slots. This is the whole of phi elimination — both
+   predecessors write the same indices, so the target reads its params by
+   index with no knowledge of who jumped. Uses assoc! on transient vectors
+   for efficiency (one write per instruction across thousands of blocks)."
+  ;; Takes the resolved block table, not the fn atom: d-bparams re-derived
+  ;; (:params (nth (:blocks @f) target)) on every branch edge — deref, keyword,
+  ;; nth, keyword — and this runs once per loop iteration in lowered code.
+  [btbl vals bt]
+  (let [target (ir/branch-target-target bt)
+        argv   (ir/branch-target-args bt)
+        params (:params (nth btbl target))]
+    (loop [i 0 v vals]
+      (if (>= i (count argv))
+        [target v]
+        (recur (inc i)
+               (assoc! v (nth params i) (get v (nth argv i))))))))
+
+(defn eval-closed
+  "Execute IR function f against args, with `closed` supplying :load-closed by
+   index. Direct indexed execution: no chunk, no stack, no lowering step.
+   Uses transient vectors for efficiency — each instruction does one assoc!
+   instead of a persistent assoc, yielding 3-4x speedup."
+  [f args closed]
+  (let [args-atom (atom args)
+        ;; The function's instruction table, resolved ONCE per call. eval-inst
+        ;; used to re-derive it as (:insts @f) on every instruction — an atom
+        ;; deref and a keyword lookup, each lowering to a trampoline, for a
+        ;; value that never changes during the call. NOTE: this is the inst
+        ;; TABLE (indexed by InstId); the `insts` bound inside the block loop
+        ;; below is that block's list of instruction IDs. Different things.
+        itbl      (:insts @f)
+        ;; Block table, likewise resolved once. d-binsts/d-bterm/d-bparams each
+        ;; re-walked (:X (nth (:blocks @f) bid)) — a deref, a keyword lookup, an
+        ;; nth and another keyword lookup — and they ran PER BLOCK ITERATION,
+        ;; which for a loop means per iteration of the user's loop. They were
+        ;; the top three allocation sites once eval-inst was fixed. Fetching
+        ;; the block once per step and reading its fields directly replaces
+        ;; three accessor calls with one nth.
+        btbl      (:blocks @f)]
+    (loop [bid   (ir/entry-block f)
+           ;; Indexed vector, pre-sized to the instruction count — this is
+           ;; fmpl's `values: Vec<Value>`. Slot i holds instruction i's result,
+           ;; so a read is a positional index rather than a hash lookup.
+           vals  (alloc-slots (ir/inst-count f))
+           steps 0]
+      (when (> steps *max-steps*)
+        (throw "ir.direct: step budget exhausted (malformed IR?)"))
+      (let [blk   (nth btbl bid)
+            insts (:insts blk)
+            ;; Straight-line body: each result lands at its OWN index, which is
+            ;; exactly what later instructions reference it by.
+            ;; Use assoc! on the transient; always use the RETURN value.
+            vals  (loop [i 0 v vals]
+                    (if (>= i (count insts))
+                      v
+                      (let [nid (nth insts i)]
+                        (recur (inc i) (assoc! v nid (eval-inst itbl v @args-atom closed nid))))))
+            term  (:term blk)
+            tinst (nth itbl term)
+            top   (nth tinst 0)
+            trefs (nth tinst 1)
+            taux  (nth tinst 2)]
+        (cond
+          (= top :return)
+          (get vals (nth trefs 0))
+
+          (= top :branch)
+          (let [[next-bid v] (write-target-args! btbl vals taux)]
+            (recur next-bid v (inc steps)))
+
+          (= top :branch-if)
+          (let [ct   taux
+                c    (get vals (nth trefs 0))
+                bt   (if c (ir/cond-target-true ct) (ir/cond-target-false ct))
+                [next-bid v] (write-target-args! btbl vals bt)]
+            (recur next-bid v (inc steps)))
+
+          (= top :tail-call)
+          ;; tail-call: self-recursive call with new arguments. Refs are the
+          ;; new arg values already evaluated (stored in vals). Reset args,
+          ;; reset vals to a fresh transient all-nil, and jump back to entry block.
+          (let [new-args (vec (map (fn [r] (get vals r)) trefs))]
+            (reset! args-atom new-args)
+            (recur (ir/entry-block f)
+                   (alloc-slots (ir/inst-count f))
+                   (inc steps)))
+
+          :else (throw (str "ir.direct: unsupported terminator " top)))))))
+
+(defn eval-fn
+  "Execute IR function f against args, with no captured environment. The
+   ordinary entry point; closures come in through invoke-value."
+  [f args]
+  (eval-closed f args []))
+
+(defn- arity-error [f n expected qualifier]
+  (throw (str "wrong number of args (" n ") passed to " (ir/fn-name f)
+              " — expected " qualifier expected)))
+
+(defn arity-checked
+  "Wrap an IR fn as a host callable that ENFORCES its declared arity.
+
+   The host-callable wrapper is necessarily (fn [& as] …) — that is the only
+   shape that can receive an arbitrary call — so the arity check the bytecode
+   path gets from its fixed-arity frame has to be reimposed here explicitly.
+   Without it every direct-path fn silently accepts any number of arguments:
+   (f 1 2 3) against [x] binds x=1 and drops the rest instead of raising, so
+   a suite's arity-error tests turn into wrong answers rather than failures.
+
+   Variadic convention follows build.lg's final-flat-args: the rest symbol
+   OCCUPIES a slot, so arity counts it and the fixed params number arity-1.
+   The rest arg is packed as a seq, nil when empty, matching Clojure."
+  [f caps]
+  (let [arity     (ir/fn-arity f)
+        variadic? (ir/fn-variadic? f)
+        fixed     (if variadic? (dec arity) arity)
+        raw       (if variadic?
+                    (fn [& as]
+                      (let [as (vec as) n (count as)]
+                        (when (< n fixed) (arity-error f n fixed "at least "))
+                        (eval-closed f
+                                     (conj (vec (take fixed as)) (seq (drop fixed as)))
+                                     caps)))
+                    (fn [& as]
+                      (let [as (vec as) n (count as)]
+                        (when (not= n fixed) (arity-error f n fixed ""))
+                        (eval-closed f as caps))))]
+    ;; Re-declare the arity the wrapper erased. `raw` must be (fn [& as] …) to
+    ;; receive an arbitrary call, but that reports Arity() -1/variadic, which
+    ;; MakeMultiArity reads as a rest-arm — collapsing every arm of a
+    ;; multi-arity fn into ma.rest. with-arity restores the declared shape so
+    ;; the dispatcher can file each arm correctly. The explicit checks above
+    ;; still stand: a NativeFn's declared arity drives DISPATCH, it is not
+    ;; enforced on invoke, so dropping them would re-open the hole.
+    (with-arity raw fixed variadic?)))
+
+(defn make-invoker
+  "Wrap an IR function as an ordinary callable, so a var can be bound to it
+   exactly as *ir-compile* binds one to chunk->fn's result. Embedding the
+   VALUE in the emitted (def name <fn>) form is what the defn macro already
+   does for the bytecode path — no quasi-quote splicing is involved, which is
+   the trap that makes this look harder than it is."
+  [f]
+  (arity-checked f []))

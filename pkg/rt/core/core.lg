@@ -1058,19 +1058,43 @@
 ;; falling back to the bytecode compiler.
 ;;
 ;; The hybrid fallback is deliberate and stays the default: without it a
-;; single unlowerable defn aborts a whole corpus, turning *ir-compile* into
-;; an all-or-nothing switch. But "falls back" and "falls back SILENTLY" are
-;; separable, and only the first is a feature. With the default settings a
-;; coverage loss is indistinguishable from success — you pay the full IR
-;; compile cost, run bytecode anyway, and nothing says so. *ir-compile-verbose*
-;; reports it but does not fail, so nothing in CI can gate on it.
-;;
-;; Turn this on when you are measuring coverage rather than shipping code:
-;; corpus censuses, pipeline development, and any test asserting that a form
-;; really lowers. Note this catches what *strict-structured?* cannot — that
-;; var is scoped to structured-control-flow drift in the GO backend, and
-;; never sees a bytecode-path lowering failure.
+;; single unlowerable defn aborts a whole corpus. But "falls back" and "falls
+;; back SILENTLY" are separable, and only the first is a feature. With the
+;; defaults a coverage loss is indistinguishable from success — you pay the
+;; full IR compile cost, run bytecode anyway, and nothing says so.
+;; *ir-compile-verbose* reports it but does not fail, so nothing in CI can
+;; gate on it. Note this catches what *strict-structured?* cannot — that var
+;; is scoped to structured-control-flow drift in the GO backend and never
+;; observes a bytecode-path lowering failure.
 (def ^:dynamic *ir-compile-strict* false)
+
+;; When true, a single-arity defn is bound to a fn that EXECUTES its IR
+;; directly (ir.direct/eval-fn) instead of being lowered to bytecode at all.
+;; The bakeoff switch: it puts identical source through the index-addressed
+;; interpreter so the two engines can be compared on the same code. Off by
+;; default and checked before *ir-compile* — this is a measurement mode, not a
+;; shipping path (direct execution is currently ~200x slower than bytecode).
+;; Falls back to bytecode on any build failure, same hybrid rule as
+;; *ir-compile*: one unbuildable defn must not abort a whole corpus.
+(def ^:dynamic *ir-direct* false)
+
+;; Direct-path census. The fallback below is SILENT — a defn that cannot lower
+;; drops to bytecode and the run still succeeds — so without a count there is
+;; no way to tell a direct arm that ran from one that fell back wholesale and
+;; merely looked like a null result. Any bakeoff must read this and treat a low
+;; :direct ratio as a FAILED MEASUREMENT, not a finding.
+;;   (deref *ir-direct-counts*) => {:direct N :fallback M}
+;; Defined with (def … (fn …)) rather than defn: this sits above the defmacro
+;; that defines defn itself, and `update` is likewise not yet available.
+(def *ir-direct-counts* (atom {:direct 0 :fallback 0}))
+
+(def ir-direct-count!
+  (fn [k]
+    (swap! *ir-direct-counts*
+           (fn [m] (assoc m k (+ 1 (get m k 0)))))))
+
+(def reset-ir-direct-counts!
+  (fn [] (reset! *ir-direct-counts* {:direct 0 :fallback 0})))
 
 (defmacro defn [name & forms]
   (let [doc        (if (string? (first forms)) (first forms) nil)
@@ -1087,42 +1111,65 @@
                      (if variadic?
                        (- (count args) 1)   ; only & doesn't count; rest-sym occupies a frame slot
                        (count args)))]
-    (if *ir-compile*
-      (let [cf-var (resolve 'ir.passes.pipeline/compile-form)]
+    ;; ONE hybrid path for both IR targets. *ir-direct* and *ir-compile* are
+    ;; not different pipelines: the compile happens first either way (expand →
+    ;; build → optimize-fn) and the targets diverge only at the LEAF — the
+    ;; strategy registry's :bytecode returns a CodeChunk that chunk->fn wraps,
+    ;; :direct returns a callable already. Keeping two branches meant the
+    ;; direct path silently missed *ir-compile-strict* and the fallback log:
+    ;; the very switch built to catch silent downgrades did not cover the
+    ;; newer path. One block, one try/catch, one fallback, target chosen up
+    ;; front.
+    (if (or *ir-direct* *ir-compile*)
+      (let [direct? *ir-direct*
+            cf-var  (resolve (if direct?
+                               (quote ir.passes.pipeline/compile-form-direct)
+                               (quote ir.passes.pipeline/compile-form)))]
         (when (nil? cf-var)
-          (throw (ex-info "*ir-compile* is true but ir.passes.pipeline isn't loaded; (require 'ir.passes.pipeline) first" {:fn :ir-compile-strict :type (type name) :value name})))
+          (throw (ex-info "*ir-direct*/*ir-compile* is true but ir.passes.pipeline isn't loaded; (require 'ir.passes.pipeline) first" {:fn :ir-compile-strict :type (type name) :value name})))
         ;; HYBRID: attempt to lower this body through the IR pipeline, but fall
-        ;; back to the standard bytecode compile when compile-form can't handle
+        ;; back to the standard bytecode compile when the pipeline can't handle
         ;; it (interop, unsupported forms, …). Without this, a single
-        ;; unlowerable defn aborts compilation — turning *ir-compile* into an
-        ;; all-or-nothing switch that collapses over real corpora. compile-form
-        ;; returns a non-chunk (an error String) on failure and chunk->fn then
-        ;; throws; the try captures both that and any pipeline error.
+        ;; unlowerable defn aborts compilation — turning the switch into an
+        ;; all-or-nothing one that collapses over real corpora.
         (or (try
               (let [_          (intern (deref #'*ns*) name)
                     whole-form (apply list 'defn name forms)
                     result     (cf-var whole-form (deref #'*ns*))]
-                (if single?
-                  ;; Single-arity: result is a lowered chunk
-                  (list 'def def-name (chunk->fn arity variadic? result))
-                  ;; Multi-arity: result is the raw *MultiArityFn value
-                  (list 'def def-name result)))
+                (if direct?
+                  ;; :direct yields a callable for single-arity and a
+                  ;; *MultiArityFn for multi — both are fns, so one test
+                  ;; covers each. Anything else is a diagnostic, not a
+                  ;; lowering: fall through rather than embed a non-callable
+                  ;; in a def and defer the failure to first call.
+                  (when (fn? result)
+                    (ir-direct-count! :direct)
+                    (list 'def def-name result))
+                  (if single?
+                    ;; Single-arity: result is a lowered chunk
+                    (list 'def def-name (chunk->fn arity variadic? result))
+                    ;; Multi-arity: result is the raw *MultiArityFn value
+                    (list 'def def-name result))))
               (catch e
                 (do
                   (when *ir-compile-verbose*
                     (let [error-msg (str e)]
-                      (println (str "ir-compile: defn " name " fell back to direct compile: " error-msg))
+                      (println (str (if direct? "ir-direct: defn " "ir-compile: defn ")
+                                    name " fell back to bytecode: " error-msg))
                       (swap! *ir-compile-fallback-log* conj [name error-msg])))
-                  ;; Strict mode: refuse the silent downgrade. Rethrow with the
-                  ;; defn named, so a coverage loss is a failure you can gate on
-                  ;; rather than a bytecode-speed function that looks compiled.
+                  ;; Strict mode: refuse the silent downgrade. Rethrow naming
+                  ;; the defn, so a coverage loss is a failure you can gate on
+                  ;; rather than a bytecode-speed fn that looks compiled. Now
+                  ;; covers :direct too.
                   (when *ir-compile-strict*
                     (throw (ex-info (str "ir-compile-strict: defn " name
                                          " failed to IR-compile: " e)
                                     {:fn :ir-compile-strict :type (type name) :value name})))
                   nil)))
-            ;; Fallback: standard bytecode compile (same as *ir-compile* off).
-            `(def ~def-name (fn ~@forms))))
+            ;; Reached on BOTH failure routes: a thrown pipeline error (caught
+            ;; above) and a non-callable result (the `when` yielding nil).
+            (do (when direct? (ir-direct-count! :fallback))
+                `(def ~def-name (fn ~@forms)))))
       `(def ~def-name (fn ~@forms)))))
 
 ;; Bound by the compiler (and macroexpand) to the whole macro call form for
@@ -1304,10 +1351,10 @@
          (let [~x (first ~s)]
            ~@body)))))
 
-;; letfn — mutually recursive local functions
-;; (letfn [(f [x] ...) (g [x] ...)] body)
-;; Uses atoms with gensym'd names for forward references, then wraps
-;; user-visible names as forwarding functions.
+  ;; letfn — mutually recursive local functions
+  ;; (letfn [(f [x] ...) (g [x] ...)] body)
+  ;; Uses atoms with gensym'd names for forward references, then wraps
+  ;; user-visible names as forwarding functions.
 (defmacro letfn [fnspecs & body]
   (let [names (map first fnspecs)
         atom-syms (map (fn [_] (gensym "letfn__")) names)
@@ -1428,8 +1475,8 @@
      ([a b c] (f (if (nil? a) x a) (if (nil? b) y b) (if (nil? c) z c)))
      ([a b c & ds] (apply f (if (nil? a) x a) (if (nil? b) y b) (if (nil? c) z c) ds)))))
 
-;; `difference` and `intersection` live in clojure.set (pkg/rt/core/set.lg),
-;; their canonical Clojure home — not clojure.core. (purify-clojure-core ①)
+  ;; `difference` and `intersection` live in clojure.set (pkg/rt/core/set.lg),
+  ;; their canonical Clojure home — not clojure.core. (purify-clojure-core ①)
 
 (defn take-while
   ([pred]
@@ -1523,18 +1570,18 @@
   ([xform coll]
    (transformer-seq* xform coll)))
 
-;; eduction: (eduction xform* coll) — compose the leading transducers and
-;; apply them to the trailing coll. The JVM returns a reusable reducible
-;; Eduction (re-runs the xform on every reduce, resetting stateful xforms);
-;; let-go has no reducible type, so this returns the seqable/reducible
-;; transformer-seq from `sequence`. Correct for single-pass use (seq/reduce
-;; once), which covers all current callers.
+  ;; eduction: (eduction xform* coll) — compose the leading transducers and
+  ;; apply them to the trailing coll. The JVM returns a reusable reducible
+  ;; Eduction (re-runs the xform on every reduce, resetting stateful xforms);
+  ;; let-go has no reducible type, so this returns the seqable/reducible
+  ;; transformer-seq from `sequence`. Correct for single-pass use (seq/reduce
+  ;; once), which covers all current callers.
 (defn eduction [& xforms]
   (sequence (apply comp (butlast xforms)) (last xforms)))
 
-;; rseq is a native builtin (supports vectors, sorted-map, sorted-set)
+  ;; rseq is a native builtin (supports vectors, sorted-map, sorted-set)
 
-;; some-fn: complement of every-pred — returns first truthy result or false
+  ;; some-fn: complement of every-pred — returns first truthy result or false
 (defn some-fn
   ([p] (fn [& args] (or (some p args) false)))
   ([p1 p2] (fn [& args] (or (some p1 args) (some p2 args) false)))
@@ -1544,8 +1591,8 @@
      (or (some p1 args) (some p2 args) (some p3 args)
          (some (fn [p] (some p args)) ps) false))))
 
-;; every-pred: complement of some-fn — the returned fn is true iff EVERY
-;; predicate holds for EVERY argument.
+  ;; every-pred: complement of some-fn — the returned fn is true iff EVERY
+  ;; predicate holds for EVERY argument.
 (defn every-pred [& ps]
   (fn [& args] (every? (fn [p] (every? p args)) ps)))
 
@@ -1637,27 +1684,27 @@
     ;; MapEntry here, matching every other entry-yielding path (first/seq/reduce).
     (clojure.lang.MapEntry/create key (get m key))))
 
-;; ->MapEntry: constructor for let-go's first-class MapEntry type (already
-;; mapped to a 2-element [k v] everywhere via MapEntryKV). Also what
-;; (MapEntry. k v) lowers to via let-go-new. The 3-arg arity exists for
-;; host-compat callers that pass a trailing value; the extra is ignored.
+  ;; ->MapEntry: constructor for let-go's first-class MapEntry type (already
+  ;; mapped to a 2-element [k v] everywhere via MapEntryKV). Also what
+  ;; (MapEntry. k v) lowers to via let-go-new. The 3-arg arity exists for
+  ;; host-compat callers that pass a trailing value; the extra is ignored.
 (defn ->MapEntry
   ([k v] (clojure.lang.MapEntry/create k v))
   ([k v _] (clojure.lang.MapEntry/create k v)))
 
-;; ns-resolve: resolve a symbol as if from another namespace. Built on the
-;; native resolve/ns-name — a fully-qualified symbol resolves through the
-;; global namespace registry and yields nil for an absent ns or var (so this
-;; is lenient where the JVM's the-ns would throw). The 3-arg arity takes a
-;; &env-style map; a symbol shadowed by env resolves to nil (matches Clojure).
+  ;; ns-resolve: resolve a symbol as if from another namespace. Built on the
+  ;; native resolve/ns-name — a fully-qualified symbol resolves through the
+  ;; global namespace registry and yields nil for an absent ns or var (so this
+  ;; is lenient where the JVM's the-ns would throw). The 3-arg arity takes a
+  ;; &env-style map; a symbol shadowed by env resolves to nil (matches Clojure).
 (defn ns-resolve
   ([ns sym] (ns-resolve ns nil sym))
   ([ns env sym]
    (when-not (and env (contains? env sym))
      (resolve (symbol (str (if (symbol? ns) ns (ns-name ns)) "/" (name sym)))))))
 
-;; inst-ms: epoch-millisecond value of a let-go time value (e.g. (now), a
-;; boxed Go time.Time). Real, backed by Go time rather than a stub.
+  ;; inst-ms: epoch-millisecond value of a let-go time value (e.g. (now), a
+  ;; boxed Go time.Time). Real, backed by Go time rather than a stub.
 (defn inst-ms [inst]
   (.UnixMilli inst))
 
@@ -1886,7 +1933,7 @@
          true))
      false)))
 
-;; nth is a native Go builtin
+  ;; nth is a native Go builtin
 
 (defmacro doseq [bind & body]
   ;; Parse binding vector into [kind ...] steps preserving order.
@@ -1929,9 +1976,9 @@
                                bind-form))))))]
       (emit steps nil))))
 
-;; for — lazy list comprehension
-;; (for [x xs, y ys, :let [z expr], :when pred, :while pred] body)
-;; Supports: multiple bindings (nested iteration), :let, :when, :while
+  ;; for — lazy list comprehension
+  ;; (for [x xs, y ys, :let [z expr], :when pred, :while pred] body)
+  ;; Supports: multiple bindings (nested iteration), :let, :when, :while
 (defn- for-emit [steps body]
   (if (empty? steps)
     (list 'list body)
@@ -2116,7 +2163,7 @@
       (when-not ~x
         (throw (->AssertionError (str "Assert failed: " ~message "\n" '~x)))))))
 
-;; flatten is defined below after sequential? is available
+  ;; flatten is defined below after sequential? is available
 
 (defn min-key
   ([k x] x)
@@ -2169,12 +2216,12 @@
 (defn seqable? [coll]
   (or (nil? coll) (coll? coll) (string? coll) (array? coll) (seq? coll)))
 
-;; contains-val? → let-go.core (pkg/rt/core/let-go/core.lg)
+  ;; contains-val? → let-go.core (pkg/rt/core/let-go/core.lg)
 
-;; mapv/filterv are EAGER (like Clojure's reduce/transduce-based versions):
-;; the callback must run inside the caller's extent so dynamic bindings are
-;; live. Routing through lazy map/filter + vec would invoke the callback via
-;; context-free thunks and lose any binding established in a child context.
+  ;; mapv/filterv are EAGER (like Clojure's reduce/transduce-based versions):
+  ;; the callback must run inside the caller's extent so dynamic bindings are
+  ;; live. Routing through lazy map/filter + vec would invoke the callback via
+  ;; context-free thunks and lose any binding established in a child context.
 (defn mapv
   ([f coll]
    (persistent! (reduce (fn [acc x] (conj! acc (f x))) (transient []) coll)))
@@ -2186,7 +2233,7 @@
 (defn filterv [pred coll]
   (persistent! (reduce (fn [acc x] (if (pred x) (conj! acc x) acc)) (transient []) coll)))
 
-;; range? → let-go.core (pkg/rt/core/let-go/core.lg)
+  ;; range? → let-go.core (pkg/rt/core/let-go/core.lg)
 
 (defn bounded-count [n coll]
   (if (counted? coll)
@@ -2201,32 +2248,32 @@
   ([keyfn comp coll]
    (sort (fn [a b] (comp (keyfn a) (keyfn b))) coll)))
 
-;; str-join → let-go.core (pkg/rt/core/let-go/core.lg)
+  ;; str-join → let-go.core (pkg/rt/core/let-go/core.lg)
 
-;; --- Records ---
+  ;; --- Records ---
 
-;; (defrecord TypeName [field1 field2 ...])
-;; Creates:
-;;   TypeName       — the RecordType (for protocol dispatch)
-;;   ->TypeName     — positional constructor
-;;   map->TypeName  — map constructor
-;; (deftype TypeName [field1 field2 ...] & protocol-impls)
-;; Creates:
-;;   TypeName    — the DType (for protocol dispatch and instance?)
-;;   ->TypeName  — positional constructor
-;; Unlike defrecord, deftype instances don't support keyword lookup, assoc,
-;; seq, or count. Fields are accessed via (.field-name instance).
-;; Inline protocol implementations are expanded to extend-type calls.
-;; --- mutable deftype support (mainline Clojure semantics) ---
-;; Fields are lexically in scope inside method bodies (bare reads), and
-;; ^:mutable / ^:unsynchronized-mutable fields are mutated with (set! field v).
-;; let-go has no compiler-level field scope, so the deftype macro rewrites
-;; method bodies: a bare field ref -> (.field recv); (set! mut-field v) ->
-;; (set-field! recv 'field v). recv is each method's first parameter.
+  ;; (defrecord TypeName [field1 field2 ...])
+  ;; Creates:
+  ;;   TypeName       — the RecordType (for protocol dispatch)
+  ;;   ->TypeName     — positional constructor
+  ;;   map->TypeName  — map constructor
+  ;; (deftype TypeName [field1 field2 ...] & protocol-impls)
+  ;; Creates:
+  ;;   TypeName    — the DType (for protocol dispatch and instance?)
+  ;;   ->TypeName  — positional constructor
+  ;; Unlike defrecord, deftype instances don't support keyword lookup, assoc,
+  ;; seq, or count. Fields are accessed via (.field-name instance).
+  ;; Inline protocol implementations are expanded to extend-type calls.
+  ;; --- mutable deftype support (mainline Clojure semantics) ---
+  ;; Fields are lexically in scope inside method bodies (bare reads), and
+  ;; ^:mutable / ^:unsynchronized-mutable fields are mutated with (set! field v).
+  ;; let-go has no compiler-level field scope, so the deftype macro rewrites
+  ;; method bodies: a bare field ref -> (.field recv); (set! mut-field v) ->
+  ;; (set-field! recv 'field v). recv is each method's first parameter.
 
-;; A field is either a bare symbol `n` or a metadata form `(with-meta n {..})`
-;; (let-go's reader emits the latter for `^:mutable n` rather than attaching
-;; metadata to the symbol object as JVM Clojure does).
+  ;; A field is either a bare symbol `n` or a metadata form `(with-meta n {..})`
+  ;; (let-go's reader emits the latter for `^:mutable n` rather than attaching
+  ;; metadata to the symbol object as JVM Clojure does).
 (defn- -dt-field-name [f]
   (if (symbol? f) f (second f)))
 
@@ -2256,8 +2303,8 @@
   (set '(let let* loop loop* when-let when-let* if-let if-let*
           when-some if-some binding with-open with-local-vars dotimes)))
 
-;; Collect the symbols a binding target introduces (conservative over
-;; destructuring: every symbol in the pattern except &).
+  ;; Collect the symbols a binding target introduces (conservative over
+  ;; destructuring: every symbol in the pattern except &).
 (defn- -dt-collect-syms [form]
   (cond
     (and (symbol? form) (not= form '&)) (list form)
@@ -2265,10 +2312,10 @@
     (map? form) (apply concat (map (fn [e] (-dt-collect-syms (vec e))) (seq form)))
     :else nil))
 
-;; How a bare field read is emitted, injected into the rewrite family so
-;; deftype and defrecord can differ. deftype instances store fields in native
-;; slots read via interop `(.field recv)`; defrecord instances are map-backed,
-;; so a field is read with canonical, nil-safe keyword access `(:field recv)`.
+  ;; How a bare field read is emitted, injected into the rewrite family so
+  ;; deftype and defrecord can differ. deftype instances store fields in native
+  ;; slots read via interop `(.field recv)`; defrecord instances are map-backed,
+  ;; so a field is read with canonical, nil-safe keyword access `(:field recv)`.
 (def -dt-dot-emit (fn [recv f] (list (symbol (str "." (name f))) recv)))
 (def -dt-kw-emit  (fn [recv f] (list (keyword f) recv)))
 
@@ -2461,12 +2508,12 @@
                     map-ctor)
               parent-forms))))
 
-;; --- Protocols ---
+  ;; --- Protocols ---
 
-;; (defprotocol Name
-;;   (method1 [this])
-;;   (method2 [this arg]))
-;; Defines a protocol and creates vars for each method.
+  ;; (defprotocol Name
+  ;;   (method1 [this])
+  ;;   (method2 [this arg]))
+  ;; Defines a protocol and creates vars for each method.
 (defmacro defprotocol [name & sigs]
   (let [doc          (if (string? (first sigs)) (first sigs) nil)
         sigs         (if (string? (first sigs)) (next sigs) sigs)
@@ -2509,10 +2556,10 @@
         alias-def    (list 'def class-alias name)]
     (cons 'do (cons proto-def (concat method-defs (list alias-def))))))
 
-;; IFn — the invokable trait. A type that implements -invoke becomes callable:
-;; (x arg ...) on such a value dispatches to (-invoke x [arg ...]), the call's
-;; arguments handed over as one vector so a single variadic -invoke covers every
-;; arity. -set-invokable-protocol! wires the VM's call path to this protocol.
+  ;; IFn — the invokable trait. A type that implements -invoke becomes callable:
+  ;; (x arg ...) on such a value dispatches to (-invoke x [arg ...]), the call's
+  ;; arguments handed over as one vector so a single variadic -invoke covers every
+  ;; arity. -set-invokable-protocol! wires the VM's call path to this protocol.
 (defprotocol IFn
   (-invoke [this args]))
 (-set-invokable-protocol! IFn -invoke)
@@ -2570,15 +2617,15 @@
                        by-proto)]
       (cons 'do extends))))
 
-;; (reify
-;;   Protocol1
-;;   (method1 [this] body1)
-;;   (method2 [this arg] body2)
-;;   Protocol2
-;;   (method3 [this] body3))
-;; Creates an anonymous, fieldless type, extends it to the listed protocols,
-;; and returns one instance. Method bodies are plain closures, so they capture
-;; surrounding lexical locals naturally.
+  ;; (reify
+  ;;   Protocol1
+  ;;   (method1 [this] body1)
+  ;;   (method2 [this arg] body2)
+  ;;   Protocol2
+  ;;   (method3 [this] body3))
+  ;; Creates an anonymous, fieldless type, extends it to the listed protocols,
+  ;; and returns one instance. Method bodies are plain closures, so they capture
+  ;; surrounding lexical locals naturally.
 (defmacro reify [& specs]
   (let [type-sym (gensym "reify__")
         parse (fn [specs]
@@ -2638,13 +2685,13 @@
                             (list (list '-set-deftype-to-string! type-sym to-string)))
                           (list (list 'make-deftype-instance type-sym))))))))
 
-;; (extend-protocol Protocol
-;;   type-expr1
-;;   (method [this] body1)
-;;   type-expr2
-;;   (method [this] body2))
-;; Type expressions and method impls are separated by checking if the protocol
-;; has a method with the same name as the first element.
+  ;; (extend-protocol Protocol
+  ;;   type-expr1
+  ;;   (method [this] body1)
+  ;;   type-expr2
+  ;;   (method [this] body2))
+  ;; Type expressions and method impls are separated by checking if the protocol
+  ;; has a method with the same name as the first element.
 (defmacro extend-protocol [protocol & specs]
   (let [sentinel ::no-type
         groups (loop [s specs
@@ -2684,7 +2731,7 @@
                      groups)]
     (cons 'do extends)))
 
-;; --- Tier 1 missing Clojure core functions ---
+  ;; --- Tier 1 missing Clojure core functions ---
 
 (defn constantly
   [x]
@@ -2883,15 +2930,15 @@
        (cons (take n s)
              (partition-all n step (nthnext s step)))))))
 
-;; --- Tier 2 functions ---
+  ;; --- Tier 2 functions ---
 
-;; future macro — runs body in a goroutine, returns a promise
+  ;; future macro — runs body in a goroutine, returns a promise
 (defmacro future [& body]
   (list 'future* (cons 'fn (cons [] body))))
 
-;; Clojure compatibility: refs are atom-backed and do not provide STM
-;; coordination. Single-threaded `dosync` is just `do`.
-;; FIXME: Replace this with real STM if let-go ever supports coordinated refs.
+  ;; Clojure compatibility: refs are atom-backed and do not provide STM
+  ;; coordination. Single-threaded `dosync` is just `do`.
+  ;; FIXME: Replace this with real STM if let-go ever supports coordinated refs.
 (def ref atom)
 (def ref-set (fn [r v] (reset! r v)))
 (def alter (fn [r f & args] (apply swap! r f args)))
@@ -2936,23 +2983,23 @@
 (defn tree-seq [branch? children root]
   (tree-walk branch? children root))
 
-;; vary-meta — returns value with (apply f (meta obj) args) as new metadata
+  ;; vary-meta — returns value with (apply f (meta obj) args) as new metadata
 (defn vary-meta [obj f & args]
   (with-meta obj (apply f (meta obj) args)))
 
-;; pmap — parallel map using futures, with a real sliding-window of
-;; in-flight work.
-;;
-;; Mechanics: `rets` is a lazy seq of futures over coll. `(drop n rets)`
-;; lazily forces realization of `rets` n elements ahead of the deref
-;; head, so at any moment up to n futures are in flight. When `coll` is
-;; a chunked source (range, persistent vector) the chunked fast path in
-;; map realizes futures in bursts of 32, which is exactly what makes
-;; pmap profitable on small fast f — without chunking the bookkeeping
-;; cost per element drowns out the parallelism.
-;;
-;; Default window: 32 (one chunk on most chunked sources). Override via
-;; the 3-arity (pmap n f coll) for fine control.
+  ;; pmap — parallel map using futures, with a real sliding-window of
+  ;; in-flight work.
+  ;;
+  ;; Mechanics: `rets` is a lazy seq of futures over coll. `(drop n rets)`
+  ;; lazily forces realization of `rets` n elements ahead of the deref
+  ;; head, so at any moment up to n futures are in flight. When `coll` is
+  ;; a chunked source (range, persistent vector) the chunked fast path in
+  ;; map realizes futures in bursts of 32, which is exactly what makes
+  ;; pmap profitable on small fast f — without chunking the bookkeeping
+  ;; cost per element drowns out the parallelism.
+  ;;
+  ;; Default window: 32 (one chunk on most chunked sources). Override via
+  ;; the 3-arity (pmap n f coll) for fine control.
 (defn pmap
   ([f coll]
    (pmap 32 f coll))
@@ -2974,13 +3021,13 @@
                             (step (map rest ss)))))))]
      (pmap #(apply f %) (step (cons coll colls))))))
 
-;; --- Multimethods ---
+  ;; --- Multimethods ---
 
-;; (defmulti name docstring? attr-map? dispatch-fn & options)
-;;   where options ∈ {:default <val> :hierarchy <val>}
-;;
-;; :hierarchy is accepted for source compatibility but not wired into
-;; dispatch (defmulti* only honors :default).
+  ;; (defmulti name docstring? attr-map? dispatch-fn & options)
+  ;;   where options ∈ {:default <val> :hierarchy <val>}
+  ;;
+  ;; :hierarchy is accepted for source compatibility but not wired into
+  ;; dispatch (defmulti* only honors :default).
 (defmacro defmulti [name & args]
   (let [doc (if (string? (first args)) (first args) nil)
         args (if (string? (first args)) (next args) args)
@@ -2997,14 +3044,14 @@
         default-val (get options :default :default)]
     `(def ~(def-meta-name name doc attr) (defmulti* ~(str name) ~dispatch-fn ~default-val))))
 
-;; (defmethod name dispatch-val [args] body)
+  ;; (defmethod name dispatch-val [args] body)
 (defmacro defmethod [name dispatch-val & fn-tail]
   (list 'set! name (list 'defmethod* name dispatch-val (cons 'fn fn-tail))))
 
-;; print-method: customizable printing. Dispatch on (type obj). The :default
-;; method is the native leaf renderer (-print-method-default), installed
-;; directly as an IFn (no .lg frame) for fast dispatch. Collection types get
-;; .lg methods (added in a later task) that recurse via pr-on.
+  ;; print-method: customizable printing. Dispatch on (type obj). The :default
+  ;; method is the native leaf renderer (-print-method-default), installed
+  ;; directly as an IFn (no .lg frame) for fast dispatch. Collection types get
+  ;; .lg methods (added in a later task) that recurse via pr-on.
 (defmulti print-method (fn [obj writer] (type obj)) :default :default)
 (set! print-method (defmethod* print-method :default -print-method-default))
 
@@ -3017,8 +3064,8 @@
     (throw (ex-info "print-dup is not supported yet (see issue #176); bind *print-dup* to false" {:fn :pr-on :type (type obj) :value obj})))
   (print-method obj writer))
 
-;; print-method collection methods: recurse through pr-on to honor custom
-;; element printing.
+  ;; print-method collection methods: recurse through pr-on to honor custom
+  ;; element printing.
 (defn- pr-sequential [items open close w]
   (.WriteString w open)
   (loop [xs (seq items) first? true]
@@ -3103,7 +3150,7 @@
 
 ;; --- Array macros ---
 
-;; (amap a idx ret expr) — map over array, returning new array of same type
+  ;; (amap a idx ret expr) — map over array, returning new array of same type
 (defmacro amap [a idx ret expr]
   `(let [a# ~a
          ~ret (aclone a#)]
@@ -3113,7 +3160,7 @@
              (recur (inc ~idx)))
          ~ret))))
 
-;; (areduce a idx ret init expr) — reduce over array
+  ;; (areduce a idx ret init expr) — reduce over array
 (defmacro areduce [a idx ret init expr]
   `(let [a# ~a]
      (loop [~idx 0 ~ret ~init]
@@ -3121,7 +3168,7 @@
          (recur (inc ~idx) ~expr)
          ~ret))))
 
-;; with-out-str — capture printed output as a string
+  ;; with-out-str — capture printed output as a string
 (defmacro with-out-str [& body]
   `(with-out-str* (fn [] ~@body)))
 

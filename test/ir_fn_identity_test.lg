@@ -1,0 +1,59 @@
+;; Function identity must survive IR lowering.
+;;
+;; A `(fn ...)` with no captures builds as a :const whose aux is a
+;; :fn-template. :const is a cheap-materialize op, so lower.lg may re-emit it
+;; at each use site instead of duplicating the stack value — sound for an int
+;; or a string, but a template const CONSTRUCTS its value when emitted
+;; (template-value → lower → chunk->fn). Re-emitting it therefore yields a
+;; DISTINCT function object per use, and identity comparison breaks:
+;;
+;;   (let [f #(+ 2 %) g f] (= f g))  =>  false   ; two separate closures
+;;
+;; Caught by clojure-test-suite's eq/not_eq (4 assertions) under *ir-compile*.
+;; Regression guard: the same form must agree across all three paths —
+;; plain bytecode, *ir-compile* (lower.lg leaf) and *ir-direct*.
+
+(ns test.ir-fn-identity-test
+  (:require
+   [ir.direct]
+   [ir.passes.pipeline]
+   [test :refer :all]))
+
+;; The checks are INLINED into each probe, not factored into a shared helper.
+;; A helper would be compiled once under whatever flag was live at ITS
+;; definition, and each probe would merely forward to that already-lowered
+;; code — so every path would report the same answer and the test would pass
+;; vacuously. The let/fn forms must sit inside the body the flag applies to.
+;;
+;; Each vector element:
+;;   1. same fn bound to two locals — must be identical
+;;   2. a local compared against itself, 3-arity
+;;   3. two SEPARATELY written closures must NOT be identical — guards against
+;;      "fixing" 1 and 2 by collapsing distinct templates into one const
+
+(defn probe-bytecode [eq]
+  [(let [f (fn [x] (+ 2 x)) g f] (eq f g))
+   (let [m (fn [x] (+ 1 x))] (eq m m m))
+   (not (eq (fn [x] (+ 2 x)) (fn [x] (+ 2 x))))])
+
+(set! *ir-compile* true)
+(defn probe-ir-compile [eq]
+  [(let [f (fn [x] (+ 2 x)) g f] (eq f g))
+   (let [m (fn [x] (+ 1 x))] (eq m m m))
+   (not (eq (fn [x] (+ 2 x)) (fn [x] (+ 2 x))))])
+(set! *ir-compile* false)
+
+(set! *ir-direct* true)
+(defn probe-ir-direct [eq]
+  [(let [f (fn [x] (+ 2 x)) g f] (eq f g))
+   (let [m (fn [x] (+ 1 x))] (eq m m m))
+   (not (eq (fn [x] (+ 2 x)) (fn [x] (+ 2 x))))])
+(set! *ir-direct* false)
+
+(deftest fn-identity-survives-lowering
+  (testing "plain bytecode preserves fn identity"
+    (is (= [true true true] (probe-bytecode =))))
+  (testing "*ir-compile* (lower.lg) preserves fn identity"
+    (is (= [true true true] (probe-ir-compile =))))
+  (testing "*ir-direct* preserves fn identity"
+    (is (= [true true true] (probe-ir-direct =)))))

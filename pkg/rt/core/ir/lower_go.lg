@@ -2237,66 +2237,66 @@
   ([f closed-exprs rid target-type]
    (coerce-arg-to-type f closed-exprs rid target-type nil))
   ([f closed-exprs rid target-type target-lat]
-  (let [src-spec (go-type-spec (ir/type-of rid f))
-        bare     (value-expr f closed-exprs rid)
-        boxed    (box-as-value f closed-exprs rid)]
-    (cond
-      (nil? bare) nil
-      (= target-type "vm.Value")
-      {:expr boxed}
-      ;; Typed-array param (#1055). The Go spec *vm.TypedArray does not carry
-      ;; the element kind, so the LATTICE types decide (target-lat is the
-      ;; callee's declared param type, from the registry entry; nil when the
-      ;; entry predates it). A proven array of the same kind passes through.
-      ;; A different kind, or a proven non-array, bails the whole call to the
-      ;; trampoline, which is bytecode semantics: the hint is ignored there and
-      ;; aget works on any array. An unproven vm.Value gets a guarded assert
-      ;; whose condition also checks Kind(), falling to the trampoline
-      ;; otherwise, so lowered and bytecode agree on every input.
-      (= target-type typed-array-spec)
-      (let [src-kind (array-elem-kind (ir/type-of rid f))
-            want     (array-elem-kind target-lat)]
-        (cond
-          (and src-kind (or (nil? want) (= src-kind want))) {:expr bare}
-          src-kind nil
-          (= src-spec "vm.Value")
-          ;; The comma-ok assert is legal Go only on an interface, and the
-          ;; boxed expr can be concrete even when the lattice says vm.Value: a
-          ;; :const boxes to a literal, and a captured outer local keeps its
-          ;; outer Go type (*vm.TypedArray) while the closure's :load-closed is
-          ;; :unknown. vm.Value(x) is a no-op on an interface, so widen always.
-          {:guard {:boxed (vm-call "Value" [boxed])
-                   :assert-spec typed-array-spec :conv nil
-                   :kind (when want (get array-kind-consts want))}}
-          :else nil))
-      (= src-spec target-type)
-      ;; typeinfer landed on the same Go type already — pass through.
-      {:expr bare}
-      ;; *T (deftype) — devirtualized constructor/method calls prove the dtype
-      ;; upstream, so the pointer assert is sound.
-      (and (string? target-type) (pos? (count target-type)) (= \* (nth target-type 0)))
-      {:expr (gogen/type-assert boxed (gogen/type target-type))}
-      ;; Unproven vm.Value into a typed scalar param: guarded runtime
-      ;; coercion. The assert is only legal Go when the source expr is
-      ;; interface-typed, i.e. src-spec vm.Value; a proven-mismatched
-      ;; scalar (concrete Go type) still bails below.
-      (and (= src-spec "vm.Value") (contains? scalar-guard-specs target-type))
-      (let [[assert-spec conv] (get scalar-guard-specs target-type)
-            ;; box-as-value emits a CONCRETE literal (e.g. vm.Int(0)) for a
-            ;; :const operand whose type typeinfer widened to a vm.Value kind
-            ;; (:number / [:union ...] / :any). Go's comma-ok type assert is
-            ;; legal only on an interface, so widen a const's boxed form to
-            ;; vm.Value first; the assert then matches (native fast path) or
-            ;; falls to the trampoline (genuine mismatch), preserving the
-            ;; bytecode path's dynamic semantics. Non-const boxed exprs are
-            ;; already vm.Value-typed and pass through unchanged (output stays
-            ;; byte-identical for the non-native-primitive guard sites).
-            guard-boxed (if (= :const (ir/op rid f))
-                          (vm-call "Value" [boxed])
-                          boxed)]
-        {:guard {:boxed guard-boxed :assert-spec assert-spec :conv conv}})
-      ;; Proven-mismatched scalars etc.: fall back to the trampoline.
-      :else nil))))
+   (let [src-spec (go-type-spec (ir/type-of rid f))
+         bare     (value-expr f closed-exprs rid)
+         boxed    (box-as-value f closed-exprs rid)]
+     (cond
+       (nil? bare) nil
+       (= target-type "vm.Value")
+       {:expr boxed}
+       ;; Typed-array param (#1055). The Go spec *vm.TypedArray does not carry
+       ;; the element kind, so the LATTICE types decide (target-lat is the
+       ;; callee's declared param type, from the registry entry; nil when the
+       ;; entry predates it). A proven array of the same kind passes through.
+       ;; A different kind, or a proven non-array, bails the whole call to the
+       ;; trampoline, which is bytecode semantics: the hint is ignored there and
+       ;; aget works on any array. An unproven vm.Value gets a guarded assert
+       ;; whose condition also checks Kind(), falling to the trampoline
+       ;; otherwise, so lowered and bytecode agree on every input.
+       (= target-type typed-array-spec)
+       (let [src-kind (array-elem-kind (ir/type-of rid f))
+             want     (array-elem-kind target-lat)]
+         (cond
+           (and src-kind (or (nil? want) (= src-kind want))) {:expr bare}
+           src-kind nil
+           (= src-spec "vm.Value")
+           ;; The comma-ok assert is legal Go only on an interface, and the
+           ;; boxed expr can be concrete even when the lattice says vm.Value: a
+           ;; :const boxes to a literal, and a captured outer local keeps its
+           ;; outer Go type (*vm.TypedArray) while the closure's :load-closed is
+           ;; :unknown. vm.Value(x) is a no-op on an interface, so widen always.
+           {:guard {:boxed (vm-call "Value" [boxed])
+                    :assert-spec typed-array-spec :conv nil
+                    :kind (when want (get array-kind-consts want))}}
+           :else nil))
+       (= src-spec target-type)
+       ;; typeinfer landed on the same Go type already — pass through.
+       {:expr bare}
+       ;; *T (deftype) — devirtualized constructor/method calls prove the dtype
+       ;; upstream, so the pointer assert is sound.
+       (and (string? target-type) (pos? (count target-type)) (= \* (nth target-type 0)))
+       {:expr (gogen/type-assert boxed (gogen/type target-type))}
+       ;; Unproven vm.Value into a typed scalar param: guarded runtime
+       ;; coercion. The assert is only legal Go when the source expr is
+       ;; interface-typed, i.e. src-spec vm.Value; a proven-mismatched
+       ;; scalar (concrete Go type) still bails below.
+       (and (= src-spec "vm.Value") (contains? scalar-guard-specs target-type))
+       (let [[assert-spec conv] (get scalar-guard-specs target-type)
+             ;; box-as-value emits a CONCRETE literal (e.g. vm.Int(0)) for a
+             ;; :const operand whose type typeinfer widened to a vm.Value kind
+             ;; (:number / [:union ...] / :any). Go's comma-ok type assert is
+             ;; legal only on an interface, so widen a const's boxed form to
+             ;; vm.Value first; the assert then matches (native fast path) or
+             ;; falls to the trampoline (genuine mismatch), preserving the
+             ;; bytecode path's dynamic semantics. Non-const boxed exprs are
+             ;; already vm.Value-typed and pass through unchanged (output stays
+             ;; byte-identical for the non-native-primitive guard sites).
+             guard-boxed (if (= :const (ir/op rid f))
+                           (vm-call "Value" [boxed])
+                           boxed)]
+         {:guard {:boxed guard-boxed :assert-spec assert-spec :conv conv}})
+       ;; Proven-mismatched scalars etc.: fall back to the trampoline.
+       :else nil))))
 
 (defn- box-result-from-type
   "Wrap a typed Go expression in the right vm.* constructor so the
@@ -2628,8 +2628,12 @@
   "Return the registry entry for a known load-var call before checking whether
    its signature can be emitted directly. nil means ordinary dynamic IFn call."
   [f callee-nid arg-count]
-  (when (and (not *direct-calls-disabled?*)
-             ;; O(1) emptiness check — seq on a map materializes every entry.
+  ;; *direct-calls-disabled?* is applied in direct-callable-entry, not here:
+  ;; only there is the entry available, and the decision depends on whether the
+  ;; hit is :native? (runtime-guarded) or a lowered sibling (unguarded).
+  ;; Rejecting at lookup time cannot make that distinction, so it disabled every
+  ;; native call in any var-root-mutating function.
+  (when (and ;; O(1) emptiness check — seq on a map materializes every entry.
              (pos? (count *lowered-registry*))
              (= :load-var (ir/op callee-nid f)))
     (let [sym     (symbol (ir/aux callee-nid f))
@@ -2655,6 +2659,32 @@
   [entry]
   (when (and entry
              (not (:variadic? entry))
+             ;; Var-root mutation in this fn's dynamic extent
+             ;; (*direct-calls-disabled?*) bars only candidates with NO runtime
+             ;; recheck.
+             ;;
+             ;; A :native? entry emits a guarded pair —
+             ;;   if rt.NativePrimsIntact() { native } else { trampoline }
+             ;; — and NativePrimsIntact is vm.GuardedRootsIntact, a GLOBAL
+             ;; deviation counter over the roots those natives call. It records
+             ;; that a guarded root changed, not who changed it, so a redef is
+             ;; observed whether it happened in a caller's extent or inside this
+             ;; very function; the guard falls to the trampoline either way.
+             ;; This is the intended Clojure-shaped contract for AOT code: call
+             ;; the native directly, while leaving a SUPERFICIAL override (a
+             ;; with-redefs-style root swap) observable. Behaviour is pinned by
+             ;; native-bridge-parity's redefinition-guard / -self-scoped tests.
+             ;;
+             ;; A NON-native entry (a lowered let-go sibling) gets an UNGUARDED
+             ;; direct call with no runtime recheck, so for those the static
+             ;; disable is the only thing keeping an override observable — it
+             ;; stays.
+             ;;
+             ;; Rejecting natives here too was redundant and expensive: one
+             ;; alter-var-root anywhere in a function disabled every native call
+             ;; in it (ir.direct's evaluator lost nth/get/count/assoc!, paying
+             ;; one ec.Invoke plus a []vm.Value allocation per call).
+             (or (not *direct-calls-disabled?*) (:native? entry))
              ;; Param + result types must be coercion-supported;
              ;; complex types fall through to the trampoline.
              (every? supported-coercion-type? (or (:param-specs entry) []))

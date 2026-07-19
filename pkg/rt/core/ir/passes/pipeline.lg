@@ -28,6 +28,7 @@
    [graph :as g]
    [ir.build]
    [ir.data :refer [reset-types!]]
+   [ir.direct :as direct]
    [ir.forms :as forms]
    [ir.lattice :as lat]
    [ir.lower :as lower]
@@ -748,7 +749,13 @@
 ;; the single seam compile-form* dispatches through and the composite fans out.
 (def lowerings
   {:bytecode (fn [ir-fn] (lower/lower ir-fn))
-   :go       (fn [ir-fn] (lower-go/lower ir-fn :bridge))})
+   :go       (fn [ir-fn] (lower-go/lower ir-fn :bridge))
+   ;; :direct executes the indexed IR by index instead of lowering it to a
+   ;; stack discipline. Its native value is a plain callable — the registry
+   ;; is deliberately non-normalizing, so no adapter is needed here: a
+   ;; CodeChunk, a {:status :lowered} map and a fn are each simply their
+   ;; own backend's native result. Callers already switch on *target*.
+   :direct   (fn [ir-fn] (direct/make-invoker ir-fn))})
 
 ;; Composite: run every registered lowering strategy against ONE shared
 ;; interim IR. The emitter (Spec 2) uses this so the IR pane and both lowering
@@ -917,7 +924,12 @@
                                  ir.passes.inline/*inline-registry*)]
                   (when (seq registry)
                     (fold-outline! built registry))))
-              ((lowerings :bytecode) (optimize-fn built)))))
+              ;; Dispatch on *target*, not a hardcoded :bytecode. This arm is
+              ;; "every non-:go target", which since #387 is more than one:
+              ;; :direct shares the whole front half (build → optimize) and
+              ;; the fold-outline orchestration, differing only in the leaf
+              ;; strategy. Hardcoding here made the registry entry inert.
+              ((lowerings *target*) (optimize-fn built)))))
         ;; Multi-arity: build each arity separately, combine
         (let [arities   (drop (if has-doc? 3 2) form)]
           (if go-target?
@@ -955,8 +967,15 @@
                                           body-forms (map expand-all (rest arity-form))
                                           expanded   (apply list 'defn name-sym args-vec body-forms)
                                           ir-fn      (-> expanded ir.build/build-fn optimize-fn)
-                                          chunk      ((lowerings :bytecode) ir-fn)]
-                                      (chunk->fn (count args-vec) false chunk)))
+                                          ;; Dispatch on *target*, not a hardcoded :bytecode —
+                                          ;; the twin of the single-arity leaf. :direct's native
+                                          ;; value is already a callable (arity-declared via
+                                          ;; with-arity, so make-multi-arity can file it); only
+                                          ;; :bytecode's CodeChunk needs chunk->fn.
+                                          lowered    ((lowerings *target*) ir-fn)]
+                                      (if (= *target* :direct)
+                                        lowered
+                                        (chunk->fn (count args-vec) false lowered))))
                                   arities)]
               (make-multi-arity (apply list fn-vals)))))))))
 
@@ -999,6 +1018,18 @@
         (chunk->fn arity variadic? chunk))
       (throw (ex-info "compile-def-fn-value: multi-arity fn form unsupported" {:fn :compile-def-fn-value :type (type args-vec) :value args-vec})))))
 
+(defn compile-form-direct [form & caller-ns]
+  "compile-form with *target* bound to :direct — the entry point core.lg's
+   *ir-direct* defn path uses. It exists because core.lg cannot (binding
+   [ir.passes.pipeline/*target* …]) a var in a namespace that isn't loaded
+   when core.lg itself is macroexpanded; it reaches this ns through resolve.
+   Binding the target here keeps that seam on this side of the boundary.
+
+   Single-arity returns ir.direct's native value — a plain callable — so the
+   caller embeds it in (def name <fn>) exactly as the bytecode path embeds
+   chunk->fn's result."
+  (binding [*target* :direct]
+    (apply compile-form form caller-ns)))
   ;; --- Go bootstrap generation -------------------------------------------
 
 (defn- go-name-for [name-sym]
@@ -2059,42 +2090,42 @@
    yields nil at its slot (the Go driver treats nil as a per-ns failure,
    preserving per-namespace resilience)."
   (binding [lower-go/*reserved-pkg-idents* (program-pkg-idents specs)]
-  (let [collected  (mapv (fn [s]
-                           (try
-                             (collect-ns-exports (nth s 0) (nth s 1) (nth s 2) (nth s 3))
-                             (catch e
-                               (println (str "WARNING: cross-pkg collect failed for "
-                                             (nth s 1) ": " e))
-                               {:exports {} :refs #{}})))
-                         specs)
-        global-reg (reduce (fn [m c] (merge m (:exports c))) {} collected)
-        ;; Normalize each ref's ns through internal-ns-sym so the wrapper-target
-        ;; match agrees with the registry key space (a ref to clojure.core/nil?
-        ;; and the lowered ns `core` both reduce to 'core) — otherwise the
-        ;; alias-remapped namespaces emit no wrappers and their callers dangle.
-        targets    (reduce (fn [s c]
-                             (into s (map (fn [k] [(lower-go/internal-ns-sym (first k)) (second k)])
-                                          (:refs c))))
-                           #{} collected)
-        ;; Cross-package edges must stay acyclic or the emitted Go has an import
-        ;; cycle. Build the candidate call graph, take its transitive closure,
-        ;; and give each package a registry view that excludes any callee able to
-        ;; reach back to it (those calls keep trampolining). Cycle-free programs
-        ;; are unaffected — every callee passes the reach test.
-        owners     (cross-pkg-owners global-reg)
-        dep-graph  (cross-pkg-dep-graph specs collected owners)
-        reach      (transitive-reach dep-graph)]
-    (binding [*wrapper-target-names*   targets
-              *emit-exported-wrappers* true]
-      (mapv (fn [s]
-              (let [caller (lower-go/internal-ns-sym (str (nth s 1)))]
-                (binding [*cross-pkg-registry* (acyclic-registry-for global-reg reach caller)]
-                  (try
-                    (lower-ns-to-go-result (nth s 0) (nth s 1) (nth s 2))
-                    (catch e
-                      (println (str "WARNING: Go lowering failed for " (nth s 1) ": " e))
-                      nil)))))
-            specs)))))
+    (let [collected  (mapv (fn [s]
+                             (try
+                               (collect-ns-exports (nth s 0) (nth s 1) (nth s 2) (nth s 3))
+                               (catch e
+                                 (println (str "WARNING: cross-pkg collect failed for "
+                                               (nth s 1) ": " e))
+                                 {:exports {} :refs #{}})))
+                           specs)
+          global-reg (reduce (fn [m c] (merge m (:exports c))) {} collected)
+          ;; Normalize each ref's ns through internal-ns-sym so the wrapper-target
+          ;; match agrees with the registry key space (a ref to clojure.core/nil?
+          ;; and the lowered ns `core` both reduce to 'core) — otherwise the
+          ;; alias-remapped namespaces emit no wrappers and their callers dangle.
+          targets    (reduce (fn [s c]
+                               (into s (map (fn [k] [(lower-go/internal-ns-sym (first k)) (second k)])
+                                            (:refs c))))
+                             #{} collected)
+          ;; Cross-package edges must stay acyclic or the emitted Go has an import
+          ;; cycle. Build the candidate call graph, take its transitive closure,
+          ;; and give each package a registry view that excludes any callee able to
+          ;; reach back to it (those calls keep trampolining). Cycle-free programs
+          ;; are unaffected — every callee passes the reach test.
+          owners     (cross-pkg-owners global-reg)
+          dep-graph  (cross-pkg-dep-graph specs collected owners)
+          reach      (transitive-reach dep-graph)]
+      (binding [*wrapper-target-names*   targets
+                *emit-exported-wrappers* true]
+        (mapv (fn [s]
+                (let [caller (lower-go/internal-ns-sym (str (nth s 1)))]
+                  (binding [*cross-pkg-registry* (acyclic-registry-for global-reg reach caller)]
+                    (try
+                      (lower-ns-to-go-result (nth s 0) (nth s 1) (nth s 2))
+                      (catch e
+                        (println (str "WARNING: Go lowering failed for " (nth s 1) ": " e))
+                        nil)))))
+              specs)))))
 
 (defn lower-all-ns-to-go [specs]
   "Compatibility wrapper: vector of rendered Go source strings (or nil). Prefer
