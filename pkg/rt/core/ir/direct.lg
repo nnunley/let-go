@@ -22,7 +22,8 @@
 
 (ns ir.direct
   (:require
-   [ir.data]))
+   [ir.data]
+   [ir.ops :as ops]))
 
 ;; Accessors inlined from ir.data on purpose. `ir/op`, `ir/refs` and `ir/aux`
 ;; are one-line indexed reads, but they live in another NAMESPACE, and gogen's
@@ -43,20 +44,47 @@
   "Runaway guard for the spike — a malformed IR shouldn't hang a test run."
   10000000)
 
-;; The op set this evaluator understands. Kept as data, not buried in the
-;; cond, so `check-fn` can answer "could the direct VM run this?" statically —
-;; which is what the corpus census needs. It cannot EXECUTE arbitrary corpus
-;; functions (they want real arguments and have side effects), so coverage is
-;; measured the same way the lowering backends measure it: can every op and
-;; terminator in the function be handled.
-(def binary-ops #{:add :sub :mul :lt :gt :lte :gte :eq :div :quot :rem :mod
-                  :bit-and :bit-or :bit-xor :bit-and-not :bit-shift-left
-                  :bit-shift-right :unsigned-bit-shift-right})
-(def unary-ops  #{:inc :dec :not :bit-not})
-(def nullary-ops #{:const :load-arg :load-var :block-arg :load-closed})
-(def value-ops  (into (into (into nullary-ops unary-ops) binary-ops)
-                      #{:call :set-var :def :make-closure :push-closed :try}))
-(def terminator-ops #{:return :branch :branch-if :tail-call})
+;; The per-CALL execution environment, threaded to eval-inst and the op-eval
+;; facets as ONE value instead of a fan-out of positional operands. `itbl` (the
+;; instruction table) and `closed` (this closure's captures) are constant for
+;; the whole call; `args` changes only at a tail-call, where eval-closed builds
+;; a fresh env — so between tail-calls the env is stable and needs no atom.
+;; A deftype (not a map): the ns's own deftype decls are forwarded to
+;; lower-ns-to-go, so construction lowers to a native `_EvalEnv()` and field
+;; reads `(. env field)` to direct Go struct selectors under gogen_ir — never
+;; the keyword hashing the hot path avoids. eval-inst's env param types as
+;; [:dtype EvalEnv] (infer-arg-types §B) so the direct-call registry keeps it a
+;; native intra-package call. The mutable value table `vals` is threaded
+;; separately, since the transient convention wants its assoc! return value
+;; used rather than a captured ref.
+(deftype EvalEnv [itbl args closed])
+
+;; The op set this evaluator understands, used by `check-fn` to answer "could
+;; the direct VM run this?" statically — what the corpus census needs. It
+;; cannot EXECUTE arbitrary corpus functions (they want real arguments and have
+;; side effects), so coverage is measured the same way the lowering backends
+;; measure it: can every op and terminator in the function be handled.
+;;
+;; Terminators are NOT enumerated here — the census asks the catalog directly
+;; via `ir/op-terminator?` (every catalog terminator is one eval-closed's
+;; driver loop handles). Value ops likewise migrate to the catalog: those
+;; carrying an op-eval facet live in `ops/eval-reified-ops`, and the allowlist
+;; below is the shrinking remainder still served by eval-inst's legacy cond.
+(def ^:private legacy-value-ops
+  "Value ops direct still executes via eval-inst's hand-written cond, not yet
+   reified with an op-eval facet in ir.ops. Shrinks each iteration toward
+   empty, at which point `value-ops` is purely catalog-derived."
+  #{:add :sub :mul :lt :gt :lte :gte :eq :div :quot :rem :mod
+    :bit-and :bit-or :bit-xor :bit-and-not :bit-shift-left
+    :bit-shift-right :unsigned-bit-shift-right
+    :inc :dec :not :bit-not
+    :load-arg :load-var :block-arg :load-closed
+    :call :set-var :def :make-closure :push-closed :try})
+
+(def value-ops
+  "Every op this evaluator can compute a value for: those reified with an
+   op-eval facet in the catalog (ir.ops) plus the shrinking legacy allowlist."
+  (into ops/eval-reified-ops legacy-value-ops))
 
 (defn unsupported-ops
   "Every op in f this evaluator cannot handle, as a set. Empty = runnable."
@@ -69,7 +97,7 @@
                         acc (d-binsts bid f))
             t   (d-bterm bid f)
             to  (when t (d-op t f))]
-        (if (and to (not (contains? terminator-ops to)))
+        (if (and to (not (ir/op-terminator? to)))
           (conj acc to)
           acc)))
     #{} (ir/blocks f)))
@@ -225,7 +253,7 @@
 (defn- eval-inst
   "Compute one instruction's value from its operands, read BY INDEX out of
    vals. Returns the value; the caller stores it at this inst's own index."
-  [itbl vals args closed nid]
+  [env vals nid]
   ;; One inst fetch, no per-instruction closures.
   ;;
   ;; d-op/d-refs/d-aux each re-walk (nth (nth (:insts @f) nid) k) — three
@@ -241,7 +269,8 @@
   ;; typeinfer a vector-typed binding, which is what lets `nth` resolve to a
   ;; native direct call instead of falling back (the same reason count/vec
   ;; direct-call in arity-checked but not here).
-  (let [inst (nth itbl nid)
+  (let [itbl (. env itbl)
+        inst (nth itbl nid)
         op   (nth inst 0)
         rs   (nth inst 1)
         aux  (nth inst 2)
@@ -265,8 +294,13 @@
       (= op :add)       (binop op a0 a1)
       (= op :sub)       (binop op a0 a1)
       (= op :lt)        (binop op a0 a1)
-      (= op :const)     aux
-      (= op :load-arg)  (nth args (int aux))
+      ;; :const is the first op reified with an op-eval facet in the catalog
+      ;; (ir.ops). Dispatching through ops/eval-op proves the facet executes,
+      ;; not just censuses. Under gogen_ir the devirtualized arm lowers to a
+      ;; direct method call; a later slice generates the whole eval-inst cond
+      ;; from the catalog so this dispatch stays intra-ns / trampoline-free.
+      (= op :const)     (ops/eval-op op env vals inst nid)
+      (= op :load-arg)  (nth (. env args) (int aux))
       (= op :load-var)  (deref (resolve (symbol aux)))
       (= op :inc)       (inc a0)
       (= op :dec)       (dec a0)
@@ -281,7 +315,7 @@
         (invoke-value callee argv))
       ;; load-closed: a captured value, read by index out of this closure's
       ;; capture vector — the same index-addressing as everything else.
-      (= op :load-closed) (nth closed (int aux))
+      (= op :load-closed) (nth (. env closed) (int aux))
       (or (= op :set-var) (= op :def) (= op :make-closure)
           (= op :push-closed) (= op :try))
       (eval-inst-rare op aux rs a0 a1 vals)
@@ -312,8 +346,7 @@
    Uses transient vectors for efficiency — each instruction does one assoc!
    instead of a persistent assoc, yielding 3-4x speedup."
   [f args closed]
-  (let [args-atom (atom args)
-        ;; The function's instruction table, resolved ONCE per call. eval-inst
+  (let [;; The function's instruction table, resolved ONCE per call. eval-inst
         ;; used to re-derive it as (:insts @f) on every instruction — an atom
         ;; deref and a keyword lookup, each lowering to a trampoline, for a
         ;; value that never changes during the call. NOTE: this is the inst
@@ -329,6 +362,10 @@
         ;; three accessor calls with one nth.
         btbl      (:blocks @f)]
     (loop [bid   (ir/entry-block f)
+           ;; The per-call environment. Rebuilt only at a tail-call (below),
+           ;; where `args` changes; a branch keeps the same env, so this
+           ;; replaces the args-atom the loop used to thread.
+           env   (->EvalEnv itbl args closed)
            ;; Indexed vector, pre-sized to the instruction count — this is
            ;; fmpl's `values: Vec<Value>`. Slot i holds instruction i's result,
            ;; so a read is a positional index rather than a hash lookup.
@@ -345,7 +382,7 @@
                     (if (>= i (count insts))
                       v
                       (let [nid (nth insts i)]
-                        (recur (inc i) (assoc! v nid (eval-inst itbl v @args-atom closed nid))))))
+                        (recur (inc i) (assoc! v nid (eval-inst env v nid))))))
             term  (:term blk)
             tinst (nth itbl term)
             top   (nth tinst 0)
@@ -357,22 +394,23 @@
 
           (= top :branch)
           (let [[next-bid v] (write-target-args! btbl vals taux)]
-            (recur next-bid v (inc steps)))
+            (recur next-bid env v (inc steps)))
 
           (= top :branch-if)
           (let [ct   taux
                 c    (get vals (nth trefs 0))
                 bt   (if c (ir/cond-target-true ct) (ir/cond-target-false ct))
                 [next-bid v] (write-target-args! btbl vals bt)]
-            (recur next-bid v (inc steps)))
+            (recur next-bid env v (inc steps)))
 
           (= top :tail-call)
           ;; tail-call: self-recursive call with new arguments. Refs are the
-          ;; new arg values already evaluated (stored in vals). Reset args,
-          ;; reset vals to a fresh transient all-nil, and jump back to entry block.
+          ;; new arg values already evaluated (stored in vals). A fresh env
+          ;; carries the new args; vals resets to a fresh all-nil transient;
+          ;; jump back to the entry block.
           (let [new-args (vec (map (fn [r] (get vals r)) trefs))]
-            (reset! args-atom new-args)
             (recur (ir/entry-block f)
+                   (->EvalEnv itbl new-args closed)
                    (alloc-slots (ir/inst-count f))
                    (inc steps)))
 

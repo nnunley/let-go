@@ -28,7 +28,14 @@
   ;; lower-go facet: statements to emit for this inst (mirrors lower-inst-stmts).
   (op-lower-stmts [this f closed-exprs nid])
   ;; typeinfer facet: result type for this inst (mirrors infer-one's arm).
-  (op-infer [this inst f state]))
+  (op-infer [this inst f state])
+  ;; direct-eval facet: compute this inst's value for ir.direct's indexed-RPN
+  ;; executor. Args are the shared execution env (the per-call EvalEnv carrying
+  ;; itbl/args/closed), the value table vals, this instruction `inst` (the
+  ;; [op refs aux] triple, already fetched by eval-inst), and its id nid — not
+  ;; a fan-out of every operand. An op reads only what it needs (a const just
+  ;; takes aux from inst); operand values come from vals via inst's refs.
+  (op-eval [this env vals inst nid]))
 
 ;; --- shared type rules (moved from typeinfer.lg's infer-one arms) ------
 
@@ -139,7 +146,10 @@
   ;; Consts emit no statement; the value is inlined at uses by value-expr.
   (op-lower-stmts [this f closed-exprs nid] [])
   ;; Type comes from the constant value itself.
-  (op-infer [this inst f state] (lat/classify-const (ir/aux inst f))))
+  (op-infer [this inst f state] (lat/classify-const (ir/aux inst f)))
+  ;; The constant is carried in the instruction's aux slot (inst[2]); direct
+  ;; execution just returns it.
+  (op-eval [this env vals inst nid] (nth inst 2)))
 
 (deftype LoadArgOp []
   IROp
@@ -265,6 +275,18 @@
    :div         (->DivOp)
    :try         (->TryOp)})
 
+;; op-keyword -> op-type instance for the op-eval (direct-execution) facet.
+;; The catalog's declaration of which ops ir.direct can execute via a facet
+;; rather than its legacy cond — its keys ARE the runnable-value-op set, so
+;; ir.direct derives coverage from here instead of a hand-maintained literal.
+;; Grows as ops are reified; ir.direct's legacy allowlist shrinks to match.
+(def direct-eval-registry {:const (->ConstOp)})
+
+;; The set of value ops carrying an op-eval facet. ir.direct/value-ops unions
+;; this with its shrinking legacy allowlist; when the allowlist empties this
+;; is the whole runnable set.
+(def eval-reified-ops (set (keys direct-eval-registry)))
+
 (defn op-type-for [op-kw]
   (get op-registry op-kw))
 
@@ -321,6 +343,16 @@
                                "pkg/ir/ir_ops.lg but no devirtualized arm here — add "
                                "the arm and the op-registry entry")
                           {:fn :lower-op :type (type op) :value op}))))
+
+;; Devirtualized direct-eval dispatch. Like infer-op/lower-op, each arm
+;; constructs the concrete op-type inline so the protocol call lowers to a
+;; DIRECT native method under gogen_ir instead of boxed var dispatch. Callers
+;; (ir.direct/eval-inst) gate on eval-reified-ops first, so the :else arm is
+;; unreachable in practice (defensive nil).
+(defn eval-op [op env vals inst nid]
+  (cond
+    (= op :const) (op-eval (->ConstOp) env vals inst nid)
+    :else nil))
 
 ;; --- catalog coherence (exhaustiveness) --------------------------------
 ;;
