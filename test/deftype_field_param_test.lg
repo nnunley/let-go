@@ -1,0 +1,38 @@
+;; General regression test for the deftype-instance-param lowering path — the
+;; user-facing capability that a plain fn taking a deftype/record instance
+;; (NOT a protocol-method receiver) constructs/reads it natively and is
+;; direct-callable by the rest of the framework. ir.direct was the first
+;; consumer; this proves the path stands on its own.
+;;
+;; Exercises: infer-arg-types' :dot constraint (a param used only as (. obj
+;; field) types [:dtype T]), the compiler's bare (. obj field) form, and the
+;; [:dtype T] -> *T param lowering with a native struct selector.
+(ns test.deftype-field-param-test
+  (:require
+   [clojure.string]
+   [gogen :as g]
+   [ir.lower-go :as lower-go]
+   [ir.passes.pipeline]
+   [test :refer :all]))
+
+;; A plain deftype (no protocol) so px/py uniquely name Pt3's fields — the
+;; field-name -> deftype registry the pipeline builds for infer-arg-types.
+(deftype Pt3 [px py])
+
+(deftest deftype-instance-param-reads-field-native
+  (testing "a non-method fn taking a deftype instance + reading a field lowers to a *T param and a native field selector"
+    (binding [ir.passes.pipeline/*target* :go
+              ir.passes.typeinfer/*deftype-ctor-types* {"->Pt3" 'Pt3}
+              ir.lower-go/*deftype-ctors* {"->Pt3" "Pt3"}
+              ir.passes.infer-arg-types/*deftype-field-owners* {"px" 'Pt3 "py" 'Pt3}]
+      (let [result (ir.passes.pipeline/compile-form
+                     '(defn get-px [p] (. p px)))
+            src (g/render (:decl result))]
+        (is (= :lowered (:status result)))
+        ;; infer-arg-types :dot constraint: p is used only as (. p px), so it
+        ;; types [:dtype Pt3] and the Go param declares as *Pt3.
+        (is (clojure.string/includes? src "*Pt3"))
+        ;; (. p px) compiles (bare-symbol field read) and lowers to a native
+        ;; struct selector arg0.px — NOT a boxed clojure.core/. dynamic call.
+        (is (clojure.string/includes? src "arg0.px"))
+        (is (not (clojure.string/includes? src "\"clojure.core\", \".\"")))))))
