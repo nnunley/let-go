@@ -1998,7 +1998,11 @@
                       (lower-defn-forms (order-defn-forms defn-forms)))
             exports (reduce
                       (fn [m r]
-                        (let [base (when (:decl r)
+                        ;; Skip private fns: they lower to unexported Go names and
+                        ;; are intra-package only. Exporting one keys the cross-pkg
+                        ;; registry to an unexported name, so a same-package caller
+                        ;; self-qualifies (`pkg.fn`) and imports its own package.
+                        (let [base (when (and (:decl r) (not (:private? r)))
                                      (lower-go/registry-entry-from-result r ns-sym pkg-name))]
                           (if base
                             (into m (map (fn [kv]

@@ -4481,6 +4481,11 @@
        :go-name emit-go-name
        :arity (ir/fn-arity f)
        :needs-error? needs-error?
+       ;; Privacy: a private (defn-/^:private) fn lowers to an UNEXPORTED Go name
+       ;; and is intra-package only — it must never enter the cross-package export
+       ;; registry (collect-ns-exports filters on this), else a same-package call
+       ;; resolves to a pkg-qualified `pkg.fn` and self-imports its own package.
+       :private? (ir/fn-private? f)
        :override-eligible? (override-uniform-value? f)
        ;; Uniform params but a typed RETURN: the wrapper boxes the result and
        ;; registers anyway (#554). Separate flag so the wrapper emitter knows to
