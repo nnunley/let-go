@@ -918,6 +918,30 @@ func (c *Context) compileForm(o vm.Value) error {
 					return c.compileForm(normalized)
 				}
 				args := lst.Next()
+				// Canonical bare-symbol field read: (. obj field) with `field`
+				// an unquoted symbol and no trailing args. Clojure accepts this
+				// form; without normalization the compiler treats `field` as a
+				// value to resolve and fails ("Can't resolve field"). Quote it
+				// so it compiles like the (.-field obj) / (. obj (quote field))
+				// forms. Only the no-arg case is rewritten — (. obj method a b)
+				// stays a method call. The IR builder lowers the same source
+				// (. obj field) to a native :dot struct selector under gogen.
+				if args != nil {
+					if memberRest := args.Next(); memberRest != nil {
+						if _, isSym := memberRest.First().(vm.Symbol); isSym && memberRest.Next() == nil {
+							target := args.First()
+							quoted := vm.EmptyList.Cons(memberRest.First()).Cons(vm.Symbol("quote"))
+							newform := vm.EmptyList.Cons(quoted).Cons(target).Cons(vm.Symbol("."))
+							if info := vm.FormSource.Get(o); info != nil {
+								vm.FormSource.Set(newform, *info)
+							}
+							if !c.hostTargetStaticallyKnown(target) {
+								rt.EmitReflectionWarningForForm(o, "host-interop", "host target type is not statically known; using dynamic member dispatch")
+							}
+							return c.compileForm(newform)
+						}
+					}
+				}
 				if args != nil && !c.hostTargetStaticallyKnown(args.First()) {
 					rt.EmitReflectionWarningForForm(o, "host-interop", "host target type is not statically known; using dynamic member dispatch")
 				}
