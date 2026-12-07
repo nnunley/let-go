@@ -2323,8 +2323,9 @@
     (or (= result-type "int") (= result-type "int64"))
     (gogen/call (gogen/field-sel (gogen/ident "vm") "Int")     [result-expr])
     (= result-type "float64") (gogen/call (gogen/field-sel (gogen/ident "vm") "Float")   [result-expr])
-    ;; *vm.TypedArray already implements vm.Value.
+    ;; *vm.TypedArray and *T deftype pointers already implement vm.Value.
     (= result-type typed-array-spec) result-expr
+    (and (string? result-type) (pos? (count result-type)) (= \* (nth result-type 0))) result-expr
     :else nil))
 
          ;; Set to an atom per-fn by lower-body; the call lowerings that emit a `callErr`
@@ -3955,6 +3956,10 @@
                 nil))
             (recur (rest remaining) (into out stmts))))))))
 
+(def ^:dynamic *enclosing-loop-label* nil)
+(def ^:dynamic *enclosing-loop-label-used?* nil)
+(def ^:dynamic *inside-switch?* false)
+
 (defn- fresh-keyword-tag-name [f bid]
   ;; A type-switch binding scopes over every clause, including the non-keyword
   ;; default body. Avoid shadowing any source/local identifier referenced there.
@@ -4036,25 +4041,27 @@
           (when-let [inst-stmts (block-inst-stmts f closed-exprs bid)]
             (let [g-expr (value-expr f closed-exprs disc)
                   arm-clauses
-                  (loop [remaining arms out []]
-                    (if (empty? remaining)
-                      out
-                      (let [arm (first remaining)
-                            kw (nth arm 0)
-                            tt (nth arm 1)
-                            then-node (nth arm 2)
-                            tt-rewritten (rewrite-branch-target-args tt subst)
-                            ts (lower-tree f closed-exprs then-node)]
-                        (if (nil? ts)
-                          nil
-                          (recur (rest remaining)
-                                 (conj out
-                                       (gogen/case-clause
-                                         ;; The inner tag is string(vm.Keyword), including the
-                                         ;; namespace. `name` would collapse :foo/a and :bar/a.
-                                         [(gogen/string-lit (subs (str kw) 1))]
-                                         (vec (concat (emit-assignments-for-target f closed-exprs tt-rewritten) ts)))))))))
-                  default-ts (lower-tree f closed-exprs default-node)
+                  (binding [*inside-switch?* true]
+                    (loop [remaining arms out []]
+                      (if (empty? remaining)
+                        out
+                        (let [arm (first remaining)
+                              kw (nth arm 0)
+                              tt (nth arm 1)
+                              then-node (nth arm 2)
+                              tt-rewritten (rewrite-branch-target-args tt subst)
+                              ts (lower-tree f closed-exprs then-node)]
+                          (if (nil? ts)
+                            nil
+                            (recur (rest remaining)
+                                   (conj out
+                                         (gogen/case-clause
+                                           ;; The inner tag is string(vm.Keyword), including the
+                                           ;; namespace. `name` would collapse :foo/a and :bar/a.
+                                           [(gogen/string-lit (subs (str kw) 1))]
+                                           (vec (concat (emit-assignments-for-target f closed-exprs tt-rewritten) ts))))))))))
+                  default-ts (binding [*inside-switch?* true]
+                               (lower-tree f closed-exprs default-node))
                   last-et-rewritten (rewrite-branch-target-args last-et subst)]
               (when (and g-expr arm-clauses default-ts)
                 (let [default-stmts
@@ -4084,23 +4091,25 @@
             (when (= "int64" (go-type-spec (ir/type-of disc f)))
               (let [g-expr (value-expr f closed-exprs disc)
                     arm-clauses
-                    (loop [remaining arms out []]
-                      (if (empty? remaining)
-                        out
-                        (let [arm (first remaining)
-                              n (nth arm 0)
-                              tt (nth arm 1)
-                              then-node (nth arm 2)
-                              tt-rewritten (rewrite-branch-target-args tt subst)
-                              ts (lower-tree f closed-exprs then-node)]
-                          (if (nil? ts)
-                            nil
-                            (recur (rest remaining)
-                                   (conj out
-                                         (gogen/case-clause
-                                           [(gogen/int-lit n)]
-                                           (vec (concat (emit-assignments-for-target f closed-exprs tt-rewritten) ts)))))))))
-                    default-ts (lower-tree f closed-exprs default-node)
+                    (binding [*inside-switch?* true]
+                      (loop [remaining arms out []]
+                        (if (empty? remaining)
+                          out
+                          (let [arm (first remaining)
+                                n (nth arm 0)
+                                tt (nth arm 1)
+                                then-node (nth arm 2)
+                                tt-rewritten (rewrite-branch-target-args tt subst)
+                                ts (lower-tree f closed-exprs then-node)]
+                            (if (nil? ts)
+                              nil
+                              (recur (rest remaining)
+                                     (conj out
+                                           (gogen/case-clause
+                                             [(gogen/int-lit n)]
+                                             (vec (concat (emit-assignments-for-target f closed-exprs tt-rewritten) ts))))))))))
+                    default-ts (binding [*inside-switch?* true]
+                                 (lower-tree f closed-exprs default-node))
                     last-et-rewritten (rewrite-branch-target-args last-et subst)]
                 (when (and g-expr arm-clauses default-ts)
                   (let [default-stmts
@@ -4114,9 +4123,15 @@
                       (vec (concat inst-stmts sw-stmt cont-stmts)))))))))
 
         :loop
-        (let [[h body-node cont-node] args]
-          (when-let [body-stmts (lower-tree f closed-exprs body-node)]
-            (let [for-stmt [(gogen/for-stmt nil nil nil body-stmts)]
+        (let [[h body-node cont-node] args
+              lbl   (str "_loop" h)
+              used? (atom false)]
+          (when-let [body-stmts (binding [*enclosing-loop-label* lbl
+                                          *enclosing-loop-label-used?* used?
+                                          *inside-switch?* false]
+                                  (lower-tree f closed-exprs body-node))]
+            (let [raw-for  (gogen/for-stmt nil nil nil body-stmts)
+                  for-stmt [(if @used? (gogen/label-stmt lbl raw-for) raw-for)]
                   cont-stmts (lower-tree f closed-exprs cont-node)]
               (if cont-stmts
                 (vec (concat for-stmt cont-stmts))
@@ -4131,7 +4146,10 @@
         [(gogen/continue-stmt)]
 
         :break
-        [(gogen/break-stmt)]
+        (if (and *inside-switch?* *enclosing-loop-label*)
+          (do (reset! *enclosing-loop-label-used?* true)
+              [(gogen/break-label-stmt *enclosing-loop-label*)])
+          [(gogen/break-stmt)])
 
         :fallthrough
         []

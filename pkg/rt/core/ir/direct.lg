@@ -1,79 +1,32 @@
-;; ir.direct — execute indexed-RPN IR directly, without lowering to a stack.
+;; ir.direct — execute indexed-RPN IR directly, without stack lowering.
 ;;
-;; SPIKE. The premise, from fmpl: the IR is already indexed — :insts is a
-;; vector indexed by InstId and every operand in :refs is an InstId — so an
-;; interpreter can read operands BY INDEX and never needs a stack discipline
-;; at all. `vals` here is fmpl's `values: Vec<Value>`: slot i holds the result
-;; of instruction i.
-;;
-;; What this sidesteps, by construction rather than by fixing:
-;;   - :lower/not-on-stack/* (535 corpus failures) — there is no stack depth
-;;     to reconstruct, so a value defined in another block or displaced by an
-;;     earlier operand simply is not a problem that can arise.
-;;   - the DUP_NTH shuffle and its junk-below (fib 23 insts vs 18) — reading
-;;     a value twice is two index reads, not a copy.
-;;   - phi/block-arg threading — a branch writes the target's params by index
-;;     before jumping, which is "both predecessors write the same slot".
-;;
-;; Written in .lg deliberately: the AOT path (lower-go, 99.5% corpus coverage)
-;; can lower this to native Go, so the fast VM is generated from the same
-;; source the interpreted one runs. Correctness first here; the op set is the
-;; minimum for the ratchet fixtures (fib, loop/recur sum), not the full set.
+;; Compiles each IR function once at make-invoker / arity-checked time into a
+;; flat bit-packed instruction array (`code` ^longs, `iconsts` ^longs, `consts`
+;; ^objects) with dual value lanes (`vals` ^objects, `ivals` ^longs) and a
+;; single loop/recur dispatch engine (`run-flat`) that lowers under gogen_ir to a
+;; Go `for { switch op { ... } }` jump table.
 
 (ns ir.direct
   (:require
    [ir.data]
    [ir.ops :as ops]))
 
-;; Accessors inlined from ir.data on purpose. `ir/op`, `ir/refs` and `ir/aux`
-;; are one-line indexed reads, but they live in another NAMESPACE, and gogen's
-;; direct-call lowering is intra-ns only — so AOT-lowered code reaches them via
-;; `ec.Invoke(rt.CachedVarFn(...), []vm.Value{...})`: a var deref, a slice
-;; allocation and a dynamic invoke, PER INSTRUCTION, in the hottest loop we
-;; have. Defining them here makes the same reads intra-ns and direct-callable.
-;; If cross-package direct calls land (*cross-pkg-registry*/
-;; *emit-exported-wrappers*), these can go back to the ir/* originals.
-(defn- d-op    [nid f] (nth (nth (:insts @f) nid) 0))
-(defn- d-refs  [nid f] (nth (nth (:insts @f) nid) 1))
-(defn- d-aux   [nid f] (nth (nth (:insts @f) nid) 2))
+;; Accessors inlined from ir.data on purpose so direct execution stays
+;; intra-ns and direct-callable under gogen_ir.
+(defn- d-op     [nid f] (nth (nth (:insts @f) nid) 0))
+(defn- d-refs   [nid f] (nth (nth (:insts @f) nid) 1))
+(defn- d-aux    [nid f] (nth (nth (:insts @f) nid) 2))
 (defn- d-binsts [bid f] (:insts (nth (:blocks @f) bid)))
 (defn- d-bterm  [bid f] (:term  (nth (:blocks @f) bid)))
 (defn- d-bparams [bid f] (:params (nth (:blocks @f) bid)))
 
 (def ^:dynamic *max-steps*
-  "Runaway guard for the spike — a malformed IR shouldn't hang a test run."
+  "Runaway guard — bounds branch/call steps per invocation."
   10000000)
 
-;; The per-CALL execution environment, threaded to eval-inst and the op-eval
-;; facets as ONE value instead of a fan-out of positional operands. `itbl` (the
-;; instruction table) and `closed` (this closure's captures) are constant for
-;; the whole call; `args` changes only at a tail-call, where eval-closed builds
-;; a fresh env — so between tail-calls the env is stable and needs no atom.
-;; A deftype (not a map): the ns's own deftype decls are forwarded to
-;; lower-ns-to-go, so construction lowers to a native `_EvalEnv()` and field
-;; reads `(. env field)` to direct Go struct selectors under gogen_ir — never
-;; the keyword hashing the hot path avoids. eval-inst's env param types as
-;; [:dtype EvalEnv] (infer-arg-types §B) so the direct-call registry keeps it a
-;; native intra-package call. The mutable value table `vals` is threaded
-;; separately, since the transient convention wants its assoc! return value
-;; used rather than a captured ref.
-(deftype EvalEnv [itbl args closed])
-
-;; The op set this evaluator understands, used by `check-fn` to answer "could
-;; the direct VM run this?" statically — what the corpus census needs. It
-;; cannot EXECUTE arbitrary corpus functions (they want real arguments and have
-;; side effects), so coverage is measured the same way the lowering backends
-;; measure it: can every op and terminator in the function be handled.
-;;
-;; Terminators are NOT enumerated here — the census asks the catalog directly
-;; via `ir/op-terminator?` (every catalog terminator is one eval-closed's
-;; driver loop handles). Value ops likewise migrate to the catalog: those
-;; carrying an op-eval facet live in `ops/eval-reified-ops`, and the allowlist
-;; below is the shrinking remainder still served by eval-inst's legacy cond.
 (def ^:private legacy-value-ops
-  "Value ops direct still executes via eval-inst's hand-written cond, not yet
-   reified with an op-eval facet in ir.ops. Shrinks each iteration toward
-   empty, at which point `value-ops` is purely catalog-derived."
+  "Value ops direct executes natively in run-flat / exec-rare!, complementing
+   catalog-reified ops in ops/eval-reified-ops."
   #{:add :sub :mul :lt :gt :lte :gte :eq :div :quot :rem :mod
     :bit-and :bit-or :bit-xor :bit-and-not :bit-shift-left
     :bit-shift-right :unsigned-bit-shift-right
@@ -82,8 +35,7 @@
     :call :set-var :def :make-closure :push-closed :try})
 
 (def value-ops
-  "Every op this evaluator can compute a value for: those reified with an
-   op-eval facet in the catalog (ir.ops) plus the shrinking legacy allowlist."
+  "Every op this evaluator can compute a value for."
   (into ops/eval-reified-ops legacy-value-ops))
 
 (defn unsupported-ops
@@ -93,7 +45,9 @@
     (fn [acc bid]
       (let [acc (reduce (fn [a nid]
                           (let [o (d-op nid f)]
-                            (if (contains? value-ops o) a (conj a o))))
+                            (if (or (= o :invalid) (contains? value-ops o))
+                              a
+                              (conj a o))))
                         acc (d-binsts bid f))
             t   (d-bterm bid f)
             to  (when t (d-op t f))]
@@ -103,8 +57,7 @@
     #{} (ir/blocks f)))
 
 (defn check-fn
-  "Throw naming the first unsupported op, or return :ok. The census entry
-   point — mirrors what try-lower-go/try-lower-bytecode report."
+  "Throw naming the first unsupported op, or return :ok."
   [f]
   (let [bad (unsupported-ops f)]
     (if (empty? bad)
@@ -112,313 +65,1091 @@
       (throw (str "ir/direct: unsupported op for direct execution: "
                   (first (seq bad)))))))
 
-(defn- bitop
-  "Bitwise binary ops, split out of binop.
+;; --- Opcodes & packing ------------------------------------------------
+;; Hot opcodes 0..26 live directly in run-flat's loop switch (using literal
+;; integers in run-flat so structurize folds them into an :int-switch).
+;; Rare opcodes >= 27 delegate to exec-rare!.
 
-   Same size-gating reason as eval-inst-rare: gogen emits native direct calls
-   only for small functions, and binop's full 19-arm cond was large enough to
-   get none — so every arithmetic op in the interpreter paid a trampoline.
-   The bitwise arms are the rare half, so they move out and the hot
-   arithmetic/comparison arms stay."
-  [op a b]
-  (cond
-    (= op :bit-and) (bit-and a b)
-    (= op :bit-or)  (bit-or a b)
-    (= op :bit-xor) (bit-xor a b)
-    (= op :bit-and-not) (bit-and-not a b)
-    (= op :bit-shift-left)  (bit-shift-left a b)
-    (= op :bit-shift-right) (bit-shift-right a b)
-    (= op :unsigned-bit-shift-right) (unsigned-bit-shift-right a b)
-    :else       (throw (str "ir.direct: unsupported binary op " op))))
+(def ^:private OP_RET          0)
+(def ^:private OP_CONST_I      1)
+(def ^:private OP_ADD_II       2)
+(def ^:private OP_SUB_II       3)
+(def ^:private OP_MUL_II       4)
+(def ^:private OP_INC_I        5)
+(def ^:private OP_DEC_I        6)
+(def ^:private OP_MOV_I        7)
+(def ^:private OP_LT_II_JGE    8)
+(def ^:private OP_LTE_II_JGT   9)
+(def ^:private OP_GT_II_JLE    10)
+(def ^:private OP_GTE_II_JLT   11)
+(def ^:private OP_EQ_II_JNE    12)
+(def ^:private OP_CONST_V      13)
+(def ^:private OP_LOAD_VAR     14)
+(def ^:private OP_LOAD_CLOSED  15)
+(def ^:private OP_MOV_V        16)
+(def ^:private OP_BOX_I        17)
+(def ^:private OP_JMP          18)
+(def ^:private OP_BR_FALSE     19)
+(def ^:private OP_CALL0        20)
+(def ^:private OP_CALL1        21)
+(def ^:private OP_CALL1_I      22)
+(def ^:private OP_CALL2        23)
+(def ^:private OP_ADD_VV       24)
+(def ^:private OP_SUB_VV       25)
+(def ^:private OP_LT_VV        26)
 
-(defn- binop [op a b]
-  (cond
-    (= op :add) (+ a b)
-    (= op :sub) (- a b)
-    (= op :mul) (* a b)
-    (= op :lt)  (< a b)
-    (= op :gt)  (> a b)
-    (= op :lte) (<= a b)
-    (= op :gte) (>= a b)
-    (= op :eq)  (= a b)
-    (= op :div) (/ a b)
-    (= op :quot) (quot a b)
-    (= op :rem) (rem a b)
-    (= op :mod) (mod a b)
-    :else       (bitop op a b)))
+;; Rare opcodes (exec-rare!)
+(def ^:private OP_QUOT_II      27)
+(def ^:private OP_REM_II       28)
+(def ^:private OP_MOD_II       29)
+(def ^:private OP_BIT_AND_II   30)
+(def ^:private OP_BIT_OR_II    31)
+(def ^:private OP_BIT_XOR_II   32)
+(def ^:private OP_BIT_ANDNOT_II 33)
+(def ^:private OP_SHL_II       34)
+(def ^:private OP_SHR_II       35)
+(def ^:private OP_USHR_II      36)
+(def ^:private OP_BIT_NOT_I    37)
+(def ^:private OP_LT_II        38)
+(def ^:private OP_LTE_II       39)
+(def ^:private OP_GT_II        40)
+(def ^:private OP_GTE_II       41)
+(def ^:private OP_EQ_II        42)
+(def ^:private OP_MUL_VV       43)
+(def ^:private OP_LTE_VV       44)
+(def ^:private OP_GT_VV        45)
+(def ^:private OP_GTE_VV       46)
+(def ^:private OP_EQ_VV        47)
+(def ^:private OP_DIV_VV       48)
+(def ^:private OP_QUOT_VV      49)
+(def ^:private OP_REM_VV       50)
+(def ^:private OP_MOD_VV       51)
+(def ^:private OP_BIT_AND_VV   52)
+(def ^:private OP_BIT_OR_VV    53)
+(def ^:private OP_BIT_XOR_VV   54)
+(def ^:private OP_BIT_ANDNOT_VV 55)
+(def ^:private OP_SHL_VV       56)
+(def ^:private OP_SHR_VV       57)
+(def ^:private OP_USHR_VV      58)
+(def ^:private OP_INC_V        59)
+(def ^:private OP_DEC_V        60)
+(def ^:private OP_NOT_V        61)
+(def ^:private OP_BIT_NOT_V    62)
+(def ^:private OP_LOAD_VAR_DYN 63)
+(def ^:private OP_CALL_N       64)
+(def ^:private OP_SET_VAR      65)
+(def ^:private OP_DEF1         66)
+(def ^:private OP_DEF2         67)
+(def ^:private OP_MAKE_CLOSURE 68)
+(def ^:private OP_PUSH_CLOSED  69)
+(def ^:private OP_TRY          70)
 
-(declare eval-closed)
+(defn- pack-inst [^long op ^long a ^long b ^long c]
+  (bit-or (bit-and op 255)
+          (bit-or (bit-shift-left (bit-and a 65535) 8)
+                  (bit-or (bit-shift-left (bit-and b 65535) 24)
+                          (bit-shift-left (bit-and c 65535) 40)))))
+
+(deftype FlatCode [code iconsts consts nregs nargs int-args?])
+
+(deftype CompiledFn [ir-fn arity variadic? int-code boxed-code-atom])
+
+(declare compile-ir-fn)
 (declare arity-checked)
 
-;; Closures are VALUES here, never mutated. build.lg's emit-template-closure
-;; threads them — `:make-closure` produces one and each `:push-closed` refs the
-;; PREVIOUS result and yields a new InstId — so appending a capture is a pure
-;; update, not a struct mutation. (A stack VM needs the mutating
-;; MAKE_CLOSURE + N×PUSH_CLOSEDOVER dance only because it must build the thing
-;; incrementally on the stack; reading captures by index needs no such
-;; encoding.) Capturing `(get vals nid)` also snapshots the VALUE at capture
-;; time, so a later write to that slot cannot leak into an existing closure.
+;; --- Closure / template support ----------------------------------------
+
 (defn- template? [v]
   (and (map? v) (= :fn-template (:kind v))))
 
 (defn- ir-closure
-  "A closure the HOST can call. Representing it as a bare map would make it
-   uncallable outside the interpreter — `(g 5)` on a map is a key lookup, not
-   an invocation — so the value is a real fn, with the template and captures
-   carried in metadata so :push-closed can extend it."
+  "Wrap an IR template + captured values as a host-callable fn with metadata
+   so subsequent :push-closed insts can extend the capture vector."
   [tmpl caps]
-  ;; arity-checked, not a bare (fn [& as] …): a closure is as much a callable
-  ;; as a top-level defn, so it owes callers the same arity contract. The
-  ;; captures ride along unchanged — enforcement wraps the call, it does not
-  ;; touch the closed-over environment.
   (with-meta (arity-checked (:fn tmpl) caps)
              {:ir-template tmpl :ir-captures caps}))
 
-(defn- ir-closure? [v] (some? (:ir-template (meta v))))
-
-(defn- invoke-value
-  "Call either a host fn or one of our IR closures. `:try` and `:call` share
-   this so exception regions and ordinary calls cannot diverge — build.lg
-   models try/catch regions AS closures (see build-try), which is why one
-   invoke path serves both."
-  [callee argv]
+(defn- invoke-fn-0 [callee]
   (if (template? callee)
-    ;; A capture-free fn* is emitted as the bare :const template (build.lg
-    ;; skips :make-closure when there is nothing to capture), so it arrives
-    ;; here unwrapped.
-    (eval-closed (:fn callee) (vec argv) [])
-    (apply callee argv)))
+    ((arity-checked (:fn callee) []))
+    (callee)))
 
-(defn- eval-inst-rare
-  "The low-frequency instruction arms, split out of eval-inst.
+(defn- invoke-fn-1 [callee a0]
+  (if (template? callee)
+    ((arity-checked (:fn callee) []) a0)
+    (callee a0)))
 
-   These execute rarely but account for most of eval-inst's body. Keeping the
-   hot dispatcher small measures better: with them inlined, fib/sumloop run
-   ~4-16% more allocations. That is ordinary code locality — fewer branches on
-   the path every instruction takes — NOT a lowering-gate workaround. (It was
-   originally added as one, before lower_go's *direct-calls-disabled?* was
-   narrowed to spare runtime-guarded natives; with that fixed, a merged
-   eval-inst does receive its native direct calls, it is simply slower.)"
-  [op aux rs a0 a1 vals]
+;; --- Rare / fallback interpreter helpers -------------------------------
+
+(defn- budget-exceeded! []
+  (throw "ir.direct: step budget exhausted (malformed IR?)"))
+
+(defn- rare-binop [^long op a b]
   (cond
-    ;; set-var: Refs[0]=var (a *vm.Var object), Refs[1]=value.
-    ;; Sets the var's root and returns the var. Matches bytecode OP_SET_VAR.
-    (= op :set-var)
-    (let [var-obj a0
-          val     a1]
+    (= op 43) (* a b)
+    (= op 44) (<= a b)
+    (= op 45) (> a b)
+    (= op 46) (>= a b)
+    (= op 47) (= a b)
+    (= op 48) (/ a b)
+    (= op 49) (quot a b)
+    (= op 50) (rem a b)
+    (= op 51) (mod a b)
+    (= op 52) (bit-and a b)
+    (= op 53) (bit-or a b)
+    (= op 54) (bit-xor a b)
+    (= op 55) (bit-and-not a b)
+    (= op 56) (bit-shift-left a b)
+    (= op 57) (bit-shift-right a b)
+    (= op 58) (unsigned-bit-shift-right a b)
+    :else (throw (str "ir.direct: illegal rare binary op " op))))
+
+(defn- exec-rare!
+  "Execute cold or multi-word opcodes outside run-flat's hot switch so
+   i-cache footprint and native Go direct-call budget remain compact.
+   Returns the next pc."
+  [^long op ^long a ^long b ^long c ^long pc
+   ^longs code ^longs iconsts ^objects consts
+   ^objects vals ^longs ivals closed]
+  (cond
+    (= op 27) (do (aset ivals a (long (quot (aget ivals b) (aget ivals c)))) (inc pc))
+    (= op 28) (do (aset ivals a (long (rem (aget ivals b) (aget ivals c)))) (inc pc))
+    (= op 29) (do (aset ivals a (long (mod (aget ivals b) (aget ivals c)))) (inc pc))
+    (= op 30) (do (aset ivals a (bit-and (aget ivals b) (aget ivals c))) (inc pc))
+    (= op 31) (do (aset ivals a (bit-or (aget ivals b) (aget ivals c))) (inc pc))
+    (= op 32) (do (aset ivals a (bit-xor (aget ivals b) (aget ivals c))) (inc pc))
+    (= op 33) (do (aset ivals a (bit-and-not (aget ivals b) (aget ivals c))) (inc pc))
+    (= op 34) (do (aset ivals a (bit-shift-left (aget ivals b) (aget ivals c))) (inc pc))
+    (= op 35) (do (aset ivals a (bit-shift-right (aget ivals b) (aget ivals c))) (inc pc))
+    (= op 36) (do (aset ivals a (unsigned-bit-shift-right (aget ivals b) (aget ivals c))) (inc pc))
+    (= op 37) (do (aset ivals a (bit-not (aget ivals b))) (inc pc))
+    (= op 38) (do (aset vals a (< (aget ivals b) (aget ivals c))) (inc pc))
+    (= op 39) (do (aset vals a (<= (aget ivals b) (aget ivals c))) (inc pc))
+    (= op 40) (do (aset vals a (> (aget ivals b) (aget ivals c))) (inc pc))
+    (= op 41) (do (aset vals a (>= (aget ivals b) (aget ivals c))) (inc pc))
+    (= op 42) (do (aset vals a (= (aget ivals b) (aget ivals c))) (inc pc))
+    (= op 59) (do (aset vals a (inc (aget vals b))) (inc pc))
+    (= op 60) (do (aset vals a (dec (aget vals b))) (inc pc))
+    (= op 61) (do (aset vals a (not (aget vals b))) (inc pc))
+    (= op 62) (do (aset vals a (bit-not (aget vals b))) (inc pc))
+    (= op 63) (do (aset vals a (deref (resolve (aget consts b)))) (inc pc))
+    (= op 64)
+    (let [spec   (aget consts b)
+          slots  (nth spec 0)
+          is-int (nth spec 1)
+          argc   (count slots)
+          argv   (loop [i 0 out []]
+                   (if (>= i argc)
+                     out
+                     (let [s (int (nth slots i))
+                           v (if (nth is-int i)
+                               (aget ivals s)
+                               (aget vals s))]
+                       (recur (inc i) (conj out v)))))
+          callee (aget vals c)]
+      (aset vals a (apply (if (template? callee) (arity-checked (:fn callee) []) callee) argv))
+      (inc pc))
+    (= op 65)
+    (let [var-obj (aget vals b)
+          val     (aget vals c)]
       (alter-var-root var-obj (constantly val))
-      var-obj)
-    ;; def: Refs[0]=var. With optional Refs[1]=value, sets the var's root.
-    ;; 1-arg form (forward declaration) just returns the var.
-    ;; 2-arg form (def with value) sets the root and returns the var.
-    (= op :def)
-    (let [var-obj a0]
-      (if (= 2 (count rs))
-        (let [val a1]
-          (alter-var-root var-obj (constantly val))
-          var-obj)
-        var-obj))
-    ;; make-closure: Refs[0]=the :const fn-template. Start an empty capture
-    ;; vector; the :push-closed chain fills it.
-    (= op :make-closure)
-    (ir-closure a0 [])
-    ;; push-closed: Refs[0]=closure-so-far, Refs[1]=captured value. Returns a
-    ;; NEW closure with the value appended — build.lg threads the result into
-    ;; the next push, so nothing needs mutating.
-    (= op :push-closed)
-    (let [cls a0
+      (aset vals a var-obj)
+      (inc pc))
+    (= op 66)
+    (do (aset vals a (aget vals b)) (inc pc))
+    (= op 67)
+    (let [var-obj (aget vals b)
+          val     (aget vals c)]
+      (alter-var-root var-obj (constantly val))
+      (aset vals a var-obj)
+      (inc pc))
+    (= op 68)
+    (do (aset vals a (ir-closure (aget vals b) [])) (inc pc))
+    (= op 69)
+    (let [cls (aget vals b)
           m   (meta cls)]
-      (ir-closure (:ir-template m) (conj (:ir-captures m) a1)))
-    ;; try: Refs[0]=body-fn, Refs[1..]=handler-fn (if aux.has-handler),
-    ;;      finally-fn (if aux.has-finally). Executes body, catches exception,
-    ;;      and runs handlers accordingly. Uses eval-fn recursively to invoke
-    ;;      the body/handler/finally (which are IR functions).
-    (= op :try)
-    (let [{:keys [has-handler has-finally]} aux
-          body-fn (get vals (nth rs 0))
-          handler-fn (when has-handler (get vals (nth rs 1)))
-          finally-fn (if has-handler
-                       (when has-finally (get vals (nth rs 2)))
-                       (when has-finally (get vals (nth rs 1))))]
-      (try
-        (let [result (invoke-value body-fn [])]
-          (when finally-fn (invoke-value finally-fn []))
-          result)
-        (catch e
-          (when-not handler-fn (throw e))
-          (let [result (invoke-value handler-fn [e])]
-            (when finally-fn (invoke-value finally-fn []))
-            result))))    :else (throw (str "ir.direct: eval-inst-rare got non-rare op " op))))
+      (aset vals a (ir-closure (:ir-template m) (conj (:ir-captures m) (aget vals c))))
+      (inc pc))
+    (= op 70)
+    (let [spec        (aget consts b)
+          body-s      (int (:body spec))
+          handler-s   (:handler spec)
+          finally-s   (:finally spec)
+          body-fn     (aget vals body-s)
+          handler-fn  (when (some? handler-s) (aget vals (int handler-s)))
+          finally-fn  (when (some? finally-s) (aget vals (int finally-s)))
+          res         (try
+                        (let [r (invoke-fn-0 body-fn)]
+                          (when finally-fn (invoke-fn-0 finally-fn))
+                          r)
+                        (catch e
+                          (when-not handler-fn (throw e))
+                          (let [r (invoke-fn-1 handler-fn e)]
+                            (when finally-fn (invoke-fn-0 finally-fn))
+                            r)))]
+      (aset vals a res)
+      (inc pc))
+    (and (>= op 43) (<= op 58))
+    (do (aset vals a (rare-binop op (aget vals b) (aget vals c))) (inc pc))
+    :else
+    (do (throw (str "ir.direct: illegal opcode " op))
+        (inc pc))))
 
-(defn- eval-inst
-  "Compute one instruction's value from its operands, read BY INDEX out of
-   vals. Returns the value; the caller stores it at this inst's own index."
-  [env vals nid]
-  ;; One inst fetch, no per-instruction closures.
-  ;;
-  ;; d-op/d-refs/d-aux each re-walk (nth (nth (:insts @f) nid) k) — three
-  ;; derefs and three map lookups where one suffices. And arg0/arg1 were
-  ;; (fn [] …) thunks, i.e. TWO closure allocations on every instruction
-  ;; executed; at ~13 instructions per fib call that alone is 26 allocs per
-  ;; call. Operands are bound eagerly instead, guarded by the ref count so an
-  ;; op with fewer operands never indexes past its refs.
-  ;; `insts` arrives already resolved. Deriving it here as (:insts @f) cost an
-  ;; atom deref plus a keyword lookup PER INSTRUCTION, and both lower to
-  ;; trampolines — ec.Invoke + a []vm.Value allocation each — for a value that
-  ;; is constant across the whole call. Hoisting it into eval-closed also gives
-  ;; typeinfer a vector-typed binding, which is what lets `nth` resolve to a
-  ;; native direct call instead of falling back (the same reason count/vec
-  ;; direct-call in arity-checked but not here).
-  (let [itbl (. env itbl)
-        inst (nth itbl nid)
-        op   (nth inst 0)
-        rs   (nth inst 1)
-        aux  (nth inst 2)
-        nrs  (count rs)
-        a0   (when (> nrs 0) (get vals (nth rs 0)))
-        a1   (when (> nrs 1) (get vals (nth rs 1)))]
-    (cond
-      ;; Hottest ops FIRST, as explicit identity tests.
-      ;;
-      ;; These used to fall through to :else, paying a failed equality test
-      ;; against every other arm on the way (15 of them) before reaching
-      ;; binop's own linear chain. CPU profiling put ~20% of runtime in
-      ;; valueEquals/identityEqShortCircuit for exactly that; it is invisible
-      ;; in allocation profiles because keyword comparison allocates nothing.
-      ;;
-      ;; NOT (contains? binary-ops op): a keyword set lookup hashes the
-      ;; keyword's characters (vm.hashUnencodedChars + mapaccess1_faststr
-      ;; measured ~10% of samples), which costs more than the scan it saves.
-      ;; Three explicit comparisons cover the arithmetic/comparison ops that
-      ;; dominate real loop bodies; the rest still reach binop via :else.
-      (= op :add)       (binop op a0 a1)
-      (= op :sub)       (binop op a0 a1)
-      (= op :lt)        (binop op a0 a1)
-      ;; :const is the first op reified with an op-eval facet in the catalog
-      ;; (ir.ops). Dispatching through ops/eval-op proves the facet executes,
-      ;; not just censuses. Under gogen_ir the devirtualized arm lowers to a
-      ;; direct method call; a later slice generates the whole eval-inst cond
-      ;; from the catalog so this dispatch stays intra-ns / trampoline-free.
-      (= op :const)     (ops/eval-op op env vals inst nid)
-      (= op :load-arg)  (nth (. env args) (int aux))
-      (= op :load-var)  (deref (resolve (symbol aux)))
-      (= op :inc)       (inc a0)
-      (= op :dec)       (dec a0)
-      (= op :not)       (not a0)
-      (= op :bit-not)   (bit-not a0)
-      ;; A block param already holds the value a predecessor wrote before
-      ;; branching — nothing to compute.
-      (= op :block-arg) (get vals nid)
-      (= op :call)
-      (let [callee (get vals (nth rs 0))
-            argv   (map (fn [r] (get vals r)) (rest rs))]
-        (invoke-value callee argv))
-      ;; load-closed: a captured value, read by index out of this closure's
-      ;; capture vector — the same index-addressing as everything else.
-      (= op :load-closed) (nth (. env closed) (int aux))
-      (or (= op :set-var) (= op :def) (= op :make-closure)
-          (= op :push-closed) (= op :try))
-      (eval-inst-rare op aux rs a0 a1 vals)
-      :else (binop op a0 a1))))
+;; --- Hot flat interpreter loop -----------------------------------------
+;; Single loop/recur with a single exiting arm (op == 0: OP_RET) so structurize
+;; folds all 27 hot opcodes into a flat Go `for { switch op { ... } }`.
 
-(defn- write-target-args!
-  "Branch-edge value passing: evaluate the edge's args and write them into the
-   TARGET block's param slots. This is the whole of phi elimination — both
-   predecessors write the same indices, so the target reads its params by
-   index with no knowledge of who jumped. Uses assoc! on transient vectors
-   for efficiency (one write per instruction across thousands of blocks)."
-  ;; Takes the resolved block table, not the fn atom: d-bparams re-derived
-  ;; (:params (nth (:blocks @f) target)) on every branch edge — deref, keyword,
-  ;; nth, keyword — and this runs once per loop iteration in lowered code.
-  [btbl vals bt]
-  (let [target (ir/branch-target-target bt)
-        argv   (ir/branch-target-args bt)
-        params (:params (nth btbl target))]
-    (loop [i 0 v vals]
-      (if (>= i (count argv))
-        [target v]
-        (recur (inc i)
-               (assoc! v (nth params i) (get v (nth argv i))))))))
+(defn- run-flat [^longs code ^longs iconsts ^objects consts
+                 ^objects vals ^longs ivals closed ^long max-steps]
+  (loop [pc 0 steps 0]
+    (let [w  (aget code pc)
+          op (bit-and w 255)
+          a  (bit-and (unsigned-bit-shift-right w 8) 65535)
+          b  (bit-and (unsigned-bit-shift-right w 24) 65535)
+          c  (bit-and (unsigned-bit-shift-right w 40) 65535)]
+      (cond
+        ;; OP_RET (sole exit from the loop)
+        (= op 0)
+        (if (= b 1) (aget ivals a) (aget vals a))
+
+        ;; OP_CONST_I
+        (= op 1)
+        (do (aset ivals a (aget iconsts b))
+            (recur (inc pc) steps))
+
+        ;; OP_ADD_II
+        (= op 2)
+        (do (aset ivals a (+ (aget ivals b) (aget ivals c)))
+            (recur (inc pc) steps))
+
+        ;; OP_SUB_II
+        (= op 3)
+        (do (aset ivals a (- (aget ivals b) (aget ivals c)))
+            (recur (inc pc) steps))
+
+        ;; OP_MUL_II
+        (= op 4)
+        (do (aset ivals a (* (aget ivals b) (aget ivals c)))
+            (recur (inc pc) steps))
+
+        ;; OP_INC_I
+        (= op 5)
+        (do (aset ivals a (inc (aget ivals b)))
+            (recur (inc pc) steps))
+
+        ;; OP_DEC_I
+        (= op 6)
+        (do (aset ivals a (dec (aget ivals b)))
+            (recur (inc pc) steps))
+
+        ;; OP_MOV_I
+        (= op 7)
+        (do (aset ivals a (aget ivals b))
+            (recur (inc pc) steps))
+
+        ;; OP_LT_II_JGE
+        (= op 8)
+        (do (when (> steps max-steps) (budget-exceeded!))
+            (if (< (aget ivals a) (aget ivals b))
+              (recur (inc pc) (inc steps))
+              (recur c (inc steps))))
+
+        ;; OP_LTE_II_JGT
+        (= op 9)
+        (do (when (> steps max-steps) (budget-exceeded!))
+            (if (<= (aget ivals a) (aget ivals b))
+              (recur (inc pc) (inc steps))
+              (recur c (inc steps))))
+
+        ;; OP_GT_II_JLE
+        (= op 10)
+        (do (when (> steps max-steps) (budget-exceeded!))
+            (if (> (aget ivals a) (aget ivals b))
+              (recur (inc pc) (inc steps))
+              (recur c (inc steps))))
+
+        ;; OP_GTE_II_JLT
+        (= op 11)
+        (do (when (> steps max-steps) (budget-exceeded!))
+            (if (>= (aget ivals a) (aget ivals b))
+              (recur (inc pc) (inc steps))
+              (recur c (inc steps))))
+
+        ;; OP_EQ_II_JNE
+        (= op 12)
+        (do (when (> steps max-steps) (budget-exceeded!))
+            (if (= (aget ivals a) (aget ivals b))
+              (recur (inc pc) (inc steps))
+              (recur c (inc steps))))
+
+        ;; OP_CONST_V
+        (= op 13)
+        (do (aset vals a (aget consts b))
+            (recur (inc pc) steps))
+
+        ;; OP_LOAD_VAR
+        (= op 14)
+        (do (aset vals a (deref (aget consts b)))
+            (recur (inc pc) steps))
+
+        ;; OP_LOAD_CLOSED
+        (= op 15)
+        (do (aset vals a (nth closed b))
+            (recur (inc pc) steps))
+
+        ;; OP_MOV_V
+        (= op 16)
+        (do (aset vals a (aget vals b))
+            (recur (inc pc) steps))
+
+        ;; OP_BOX_I
+        (= op 17)
+        (do (aset vals a (aget ivals b))
+            (recur (inc pc) steps))
+
+        ;; OP_JMP
+        (= op 18)
+        (do (when (> steps max-steps) (budget-exceeded!))
+            (recur c (inc steps)))
+
+        ;; OP_BR_FALSE
+        (= op 19)
+        (do (when (> steps max-steps) (budget-exceeded!))
+            (if (aget vals a)
+              (recur (inc pc) (inc steps))
+              (recur c (inc steps))))
+
+        ;; OP_CALL0
+        (= op 20)
+        (do (when (> steps max-steps) (budget-exceeded!))
+            (aset vals a ((aget vals b)))
+            (recur (inc pc) (inc steps)))
+
+        ;; OP_CALL1
+        (= op 21)
+        (do (when (> steps max-steps) (budget-exceeded!))
+            (aset vals a ((aget vals b) (aget vals c)))
+            (recur (inc pc) (inc steps)))
+
+        ;; OP_CALL1_I
+        (= op 22)
+        (do (when (> steps max-steps) (budget-exceeded!))
+            (aset vals a ((aget vals b) (aget ivals c)))
+            (recur (inc pc) (inc steps)))
+
+        ;; OP_CALL2 (2-word)
+        (= op 23)
+        (do (when (> steps max-steps) (budget-exceeded!))
+            (let [w1    (aget code (inc pc))
+                  c2a1  (bit-and (unsigned-bit-shift-right w1 8) 65535)
+                  flags (bit-and (unsigned-bit-shift-right w1 24) 65535)
+                  v0    (if (= 0 (bit-and flags 1)) (aget vals c) (aget ivals c))
+                  v1    (if (= 0 (bit-and flags 2)) (aget vals c2a1) (aget ivals c2a1))]
+              (aset vals a ((aget vals b) v0 v1))
+              (recur (+ pc 2) (inc steps))))
+
+        ;; OP_ADD_VV
+        (= op 24)
+        (do (aset vals a (+ (aget vals b) (aget vals c)))
+            (recur (inc pc) steps))
+
+        ;; OP_SUB_VV
+        (= op 25)
+        (do (aset vals a (- (aget vals b) (aget vals c)))
+            (recur (inc pc) steps))
+
+        ;; OP_LT_VV
+        (= op 26)
+        (do (aset vals a (< (aget vals b) (aget vals c)))
+            (recur (inc pc) steps))
+
+        :else
+        (let [next-pc (bit-or (exec-rare! op a b c pc code iconsts consts vals ivals closed) 0)]
+          (recur next-pc (inc steps)))))))
+
+;; --- IR -> FlatCode compiler -------------------------------------------
+
+(def ^:private int-preserving-ops
+  #{:add :sub :mul :quot :rem :mod
+    :bit-and :bit-or :bit-xor :bit-and-not
+    :bit-shift-left :bit-shift-right :unsigned-bit-shift-right
+    :inc :dec :bit-not})
+
+(def ^:private fusable-cmp-opcodes
+  {:lt  OP_LT_II_JGE
+   :lte OP_LTE_II_JGT
+   :gt  OP_GT_II_JLE
+   :gte OP_GTE_II_JLT
+   :eq  OP_EQ_II_JNE})
+
+(def ^:private int-cmp-opcodes
+  {:lt  OP_LT_II
+   :lte OP_LTE_II
+   :gt  OP_GT_II
+   :gte OP_GTE_II
+   :eq  OP_EQ_II})
+
+(def ^:private int-bin-opcodes
+  {:add OP_ADD_II
+   :sub OP_SUB_II
+   :mul OP_MUL_II
+   :quot OP_QUOT_II
+   :rem OP_REM_II
+   :mod OP_MOD_II
+   :bit-and OP_BIT_AND_II
+   :bit-or  OP_BIT_OR_II
+   :bit-xor OP_BIT_XOR_II
+   :bit-and-not OP_BIT_ANDNOT_II
+   :bit-shift-left OP_SHL_II
+   :bit-shift-right OP_SHR_II
+   :unsigned-bit-shift-right OP_USHR_II})
+
+(def ^:private boxed-bin-opcodes
+  {:add OP_ADD_VV
+   :sub OP_SUB_VV
+   :lt  OP_LT_VV
+   :mul OP_MUL_VV
+   :lte OP_LTE_VV
+   :gt  OP_GT_VV
+   :gte OP_GTE_VV
+   :eq  OP_EQ_VV
+   :div OP_DIV_VV
+   :quot OP_QUOT_VV
+   :rem OP_REM_VV
+   :mod OP_MOD_VV
+   :bit-and OP_BIT_AND_VV
+   :bit-or  OP_BIT_OR_VV
+   :bit-xor OP_BIT_XOR_VV
+   :bit-and-not OP_BIT_ANDNOT_VV
+   :bit-shift-left OP_SHL_VV
+   :bit-shift-right OP_SHR_VV
+   :unsigned-bit-shift-right OP_USHR_VV})
+
+(defn- compute-int-routes
+  "Optimistic fixed-point type router over IR function `f`.
+   Returns {:int-nids #{...} :int-arg-slots #{...}} identifying every SSA
+   value and entry arg slot guaranteed to hold an unboxed machine int64."
+  [f int-args?]
+  (let [ninsts (ir/inst-count f)
+        arity  (ir/fn-arity f)
+        var?   (ir/fn-variadic? f)
+        fixed  (if var? (dec arity) arity)
+        blocks (ir/blocks f)
+        param-incoming
+        (let [m (atom {})]
+          (doseq [bid blocks]
+            (let [term (d-bterm bid f)]
+              (when term
+                (let [top  (d-op term f)
+                      taux (d-aux term f)
+                      bts  (cond (= top :branch) [taux]
+                                 (= top :branch-if) [(ir/cond-target-true taux) (ir/cond-target-false taux)]
+                                 :else [])]
+                  (doseq [bt bts]
+                    (let [tgt  (ir/branch-target-target bt)
+                          tps  (d-bparams tgt f)
+                          args (ir/branch-target-args bt)]
+                      (loop [i 0]
+                        (when (and (< i (count tps)) (< i (count args)))
+                          (let [tp (nth tps i)]
+                            (when (not= :invalid (d-op tp f))
+                              (swap! m update tp (fn [v] (conj (or v []) (nth args i))))))
+                          (recur (inc i))))))))))
+          @m)
+        recur-arg-srcs
+        (let [m (atom {})]
+          (doseq [bid blocks]
+            (let [term (d-bterm bid f)]
+              (when term
+                (let [top (d-op term f)]
+                  (when (or (= top :recur-fn) (= top :tail-call))
+                    (let [rs (d-refs term f)]
+                      (loop [i 0]
+                        (when (< i (count rs))
+                          (swap! m update i (fn [v] (conj (or v []) (nth rs i))))
+                          (recur (inc i))))))))))
+          @m)
+        ;; Optimistically seed :const int, candidate :load-arg, :block-arg, and
+        ;; int-preserving arithmetic ops, then monotonically prune until stable.
+        int-set
+        (atom (reduce (fn [s nid]
+                        (let [op (d-op nid f)]
+                          (cond
+                            (= op :invalid) s
+                            (= op :block-arg) (conj s nid)
+                            (contains? int-preserving-ops op) (conj s nid)
+                            (and (= op :const) (int? (d-aux nid f))) (conj s nid)
+                            (and int-args? (= op :load-arg) (< (int (d-aux nid f)) fixed))
+                            (conj s nid)
+                            :else s)))
+                      #{}
+                      (range ninsts)))]
+    (loop []
+      (let [cur     @int-set
+            changed (atom false)]
+        (doseq [nid (range ninsts)]
+          (when (contains? cur nid)
+            (let [op (d-op nid f)]
+              (cond
+                (= op :block-arg)
+                (let [srcs (get param-incoming nid)]
+                  (when (or (empty? srcs)
+                            (not (every? (fn [a] (contains? cur a)) srcs)))
+                    (swap! int-set disj nid)
+                    (reset! changed true)))
+
+                (= op :load-arg)
+                (let [k     (int (d-aux nid f))
+                      rsrcs (get recur-arg-srcs k)]
+                  (when (and (seq rsrcs)
+                             (not (every? (fn [a] (contains? cur a)) rsrcs)))
+                    (swap! int-set disj nid)
+                    (reset! changed true)))
+
+                (contains? int-preserving-ops op)
+                (when (not (every? (fn [r] (contains? cur r)) (d-refs nid f)))
+                  (swap! int-set disj nid)
+                  (reset! changed true))))))
+        (when @changed (recur))))
+    (let [final-nids @int-set
+          int-arg-slots
+          (if (not int-args?)
+            #{}
+            (reduce (fn [s k]
+                      (let [rsrcs (get recur-arg-srcs k)]
+                        (if (every? (fn [a] (contains? final-nids a)) rsrcs)
+                          (conj s k)
+                          s)))
+                    #{}
+                    (range fixed)))]
+      {:int-nids final-nids :int-arg-slots int-arg-slots})))
+
+(defn- reachable-ordered-blocks
+  "Order blocks reachable from entry in RPO-like DFS order so loops stay contiguous
+   and dead blocks from optimization passes are omitted."
+  [f]
+  (let [entry   (ir/entry-block f)
+        visited (atom #{entry})
+        order   (atom [entry])]
+    (loop [stack [entry]]
+      (when (seq stack)
+        (let [bid  (peek stack)
+              st   (pop stack)
+              term (d-bterm bid f)
+              succs (if term
+                      (let [top (d-op term f) aux (d-aux term f)]
+                        (cond
+                          (= top :branch)
+                          [(ir/branch-target-target aux)]
+                          (= top :branch-if)
+                          [(ir/branch-target-target (ir/cond-target-true aux))
+                           (ir/branch-target-target (ir/cond-target-false aux))]
+                          :else []))
+                      [])]
+          (let [next-stack (reduce (fn [stk s]
+                                     (if (contains? @visited s)
+                                       stk
+                                       (do (swap! visited conj s)
+                                           (swap! order conj s)
+                                           (conj stk s))))
+                                   st
+                                   (rseq succs))]
+            (recur next-stack)))))
+    @order))
+
+(defn- count-uses [f ordered-blocks]
+  (let [counts (atom {})]
+    (doseq [bid ordered-blocks]
+      (doseq [nid (d-binsts bid f)]
+        (when (not= :invalid (d-op nid f))
+          (doseq [r (d-refs nid f)]
+            (swap! counts update r (fn [c] (inc (or c 0)))))))
+      (when-let [term (d-bterm bid f)]
+        (doseq [r (d-refs term f)]
+          (swap! counts update r (fn [c] (inc (or c 0)))))
+        (let [top (d-op term f) aux (d-aux term f)]
+          (cond
+            (= top :branch)
+            (doseq [a (ir/branch-target-args aux)]
+              (swap! counts update a (fn [c] (inc (or c 0)))))
+            (= top :branch-if)
+            (do
+              (doseq [a (ir/branch-target-args (ir/cond-target-true aux))]
+                (swap! counts update a (fn [c] (inc (or c 0)))))
+              (doseq [a (ir/branch-target-args (ir/cond-target-false aux))]
+                (swap! counts update a (fn [c] (inc (or c 0))))))))))
+    @counts))
+
+(defn- sequence-parallel-moves
+  "Convert simultaneous move specs [{:dst s :dst-int? b :src s2 :src-int? b2} ...]
+   into an ordered vector of [op a b] instructions using `scratch` slot to break
+   any register permutation cycles."
+  [pairs scratch]
+  (let [pending (vec (filter (fn [p]
+                               (not (and (= (:dst p) (:src p))
+                                         (= (:dst-int? p) (:src-int? p)))))
+                             pairs))
+        move-op (fn [p]
+                  (cond
+                    (and (:dst-int? p) (:src-int? p)) OP_MOV_I
+                    (and (not (:dst-int? p)) (:src-int? p)) OP_BOX_I
+                    (and (not (:dst-int? p)) (not (:src-int? p))) OP_MOV_V
+                    :else (throw "ir.direct: internal error moving boxed slot into int slot")))]
+    (loop [rem pending out []]
+      (if (empty? rem)
+        out
+        (let [ready (loop [i 0]
+                      (if (>= i (count rem))
+                        -1
+                        (let [wslot [(:dst (nth rem i)) (:dst-int? (nth rem i))]
+                              conflict? (loop [j 0]
+                                          (cond
+                                            (>= j (count rem)) false
+                                            (= j i) (recur (inc j))
+                                            (let [q (nth rem j)]
+                                              (= wslot [(:src q) (:src-int? q)])) true
+                                            :else (recur (inc j))))]
+                          (if conflict? (recur (inc i)) i))))]
+          (if (>= ready 0)
+            (let [p    (nth rem ready)
+                  rem' (vec (concat (take ready rem) (drop (inc ready) rem)))]
+              (recur rem' (conj out [(move-op p) (:dst p) (:src p)])))
+            ;; Cycle detected: save rem[0]'s destination to scratch, redirect readers.
+            (let [p0     (nth rem 0)
+                  d-slot (:dst p0)
+                  d-int? (:dst-int? p0)
+                  save   [(if d-int? OP_MOV_I OP_MOV_V) scratch d-slot]
+                  rem'   (mapv (fn [q]
+                                 (if (and (= (:src q) d-slot) (= (:src-int? q) d-int?))
+                                   (assoc q :src scratch)
+                                   q))
+                               rem)]
+              (recur rem' (conj out save)))))))))
+
+(defn compile-ir-fn
+  "Compile IR function `f` into a FlatCode artifact."
+  [f int-args?]
+  (let [arity          (ir/fn-arity f)
+        ninsts         (ir/inst-count f)
+        nregs          (+ arity ninsts 1)
+        _              (when (>= nregs 65535)
+                         (throw (str "ir.direct: function exceeds 65535 slots (" (ir/fn-name f) ")")))
+        scratch        (dec nregs)
+        routes         (compute-int-routes f int-args?)
+        int-nids       (:int-nids routes)
+        int-arg-slots  (:int-arg-slots routes)
+        ;; Map each nid -> physical slot (load-arg aliases arg slot 0..arity-1).
+        nid->slot      (let [arr (atom (vec (map (fn [i] (+ arity i)) (range ninsts))))]
+                         (doseq [nid (range ninsts)]
+                           (when (= :load-arg (d-op nid f))
+                             (swap! arr assoc nid (int (d-aux nid f)))))
+                         @arr)
+        slot-of        (fn [nid] (nth nid->slot nid))
+        int-routed?    (fn [nid] (contains? int-nids nid))
+        ordered-blocks (reachable-ordered-blocks f)
+        use-counts     (count-uses f ordered-blocks)
+        ;; Identify :const fn-templates fed to :make-closure vs standalone ones.
+        closure-tmpl-nids
+        (let [s (atom #{})]
+          (doseq [bid ordered-blocks nid (d-binsts bid f)]
+            (when (= :make-closure (d-op nid f))
+              (swap! s conj (nth (d-refs nid f) 0))))
+          @s)
+        iconsts-vec    (atom [])
+        iconsts-map    (atom {})
+        consts-vec     (atom [])
+        consts-dedup   (atom {})
+        add-iconst!    (fn [v]
+                         (let [v (long v)]
+                           (if-let [idx (get @iconsts-map v)]
+                             idx
+                             (let [idx (count @iconsts-vec)]
+                               (swap! iconsts-vec conj v)
+                               (swap! iconsts-map assoc v idx)
+                               idx))))
+        add-const!     (fn [v dedup?]
+                         (if (and dedup? (contains? @consts-dedup v))
+                           (get @consts-dedup v)
+                           (let [idx (count @consts-vec)]
+                             (swap! consts-vec conj v)
+                             (when dedup?
+                               (swap! consts-dedup assoc v idx))
+                             idx)))
+        insns          (atom [])
+        labels         (atom {})
+        tramp-seq      (atom 0)
+        emit!          (fn [op a b c]
+                         (swap! insns conj [:raw op a b c]))
+        emit-jmp!      (fn [op a b lbl]
+                         (swap! insns conj [:jmp op a b lbl]))
+        mark-label!    (fn [lbl]
+                         (swap! labels assoc lbl (count @insns)))
+        ensure-boxed!  (fn [nid]
+                         (when (int-routed? nid)
+                           (let [s (slot-of nid)]
+                             (emit! OP_BOX_I s s 0))))
+        edge-move-pairs
+        (fn [bt]
+          (let [tgt    (ir/branch-target-target bt)
+                params (d-bparams tgt f)
+                args   (ir/branch-target-args bt)]
+            (loop [i 0 acc []]
+              (if (>= i (count params))
+                acc
+                (let [p (nth params i)]
+                  (if (= :invalid (d-op p f))
+                    (recur (inc i) acc)
+                    (let [a (nth args i)]
+                      (recur (inc i)
+                             (conj acc {:dst      (slot-of p)
+                                        :dst-int? (int-routed? p)
+                                        :src      (slot-of a)
+                                        :src-int? (int-routed? a)})))))))))
+        emit-moves!
+        (fn [pairs]
+          (doseq [mv (sequence-parallel-moves pairs scratch)]
+            (emit! (nth mv 0) (nth mv 1) (nth mv 2) 0)))]
+    ;; Box any fixed entry arg that arrived in ivals[k] if int-args? is true
+    ;; but the slot k was forced onto the boxed lane (e.g. non-int recur-fn).
+    ;; Emitted at pc 0 before [:block entry], so :recur-fn jumps straight to
+    ;; [:block entry] without re-boxing.
+    (when int-args?
+      (let [fixed (if (ir/fn-variadic? f) (dec arity) arity)]
+        (loop [k 0]
+          (when (< k fixed)
+            (when (not (contains? int-arg-slots k))
+              (emit! OP_BOX_I k k 0))
+            (recur (inc k))))))
+    (loop [bi 0]
+      (when (< bi (count ordered-blocks))
+        (let [bid      (nth ordered-blocks bi)
+              next-bid (when (< (inc bi) (count ordered-blocks))
+                         (nth ordered-blocks (inc bi)))
+              binsts   (d-binsts bid f)
+              term     (d-bterm bid f)
+              top      (when term (d-op term f))
+              trefs    (when term (d-refs term f))
+              taux     (when term (d-aux term f))
+              ;; Check for single-use same-block int comparison + branch-if fusion
+              fused-cmp-nid
+              (when (and (= top :branch-if) (= 1 (count trefs)))
+                (let [cnid (nth trefs 0)
+                      cop  (d-op cnid f)]
+                  (when (and (contains? fusable-cmp-opcodes cop)
+                             (= 1 (get use-counts cnid 0))
+                             (some (fn [x] (= x cnid)) binsts)
+                             (= 2 (count (d-refs cnid f)))
+                             (every? int-routed? (d-refs cnid f)))
+                    cnid)))]
+          (mark-label! [:block bid])
+          ;; Emit block instructions
+          (doseq [nid binsts]
+            (let [op (d-op nid f)]
+              (when (and (not= nid fused-cmp-nid)
+                         (not= op :invalid)
+                         (not= op :block-arg)
+                         (not= op :load-arg))
+                (let [dst  (slot-of nid)
+                      rs   (d-refs nid f)
+                      aux  (d-aux nid f)
+                      nrs  (count rs)]
+                  (cond
+                    (= op :const)
+                    (if (int-routed? nid)
+                      (emit! OP_CONST_I dst (add-iconst! (ops/eval-op :const nil nil (nth (:insts @f) nid) nid)) 0)
+                      (let [cv (ops/eval-op :const nil nil (nth (:insts @f) nid) nid)]
+                        (if (template? cv)
+                          (if (contains? closure-tmpl-nids nid)
+                            (emit! OP_CONST_V dst (add-const! cv false) 0)
+                            (emit! OP_CONST_V dst (add-const! (ir-closure cv []) false) 0))
+                          (emit! OP_CONST_V dst (add-const! cv true) 0))))
+
+                    (= op :load-var)
+                    (let [sym (symbol aux)
+                          rv  (resolve sym)]
+                      (if rv
+                        (emit! OP_LOAD_VAR dst (add-const! rv true) 0)
+                        (emit! OP_LOAD_VAR_DYN dst (add-const! sym true) 0)))
+
+                    (= op :load-closed)
+                    (emit! OP_LOAD_CLOSED dst (int aux) 0)
+
+                    (= op :inc)
+                    (if (int-routed? nid)
+                      (emit! OP_INC_I dst (slot-of (nth rs 0)) 0)
+                      (do (ensure-boxed! (nth rs 0))
+                          (emit! OP_INC_V dst (slot-of (nth rs 0)) 0)))
+
+                    (= op :dec)
+                    (if (int-routed? nid)
+                      (emit! OP_DEC_I dst (slot-of (nth rs 0)) 0)
+                      (do (ensure-boxed! (nth rs 0))
+                          (emit! OP_DEC_V dst (slot-of (nth rs 0)) 0)))
+
+                    (= op :not)
+                    (do (ensure-boxed! (nth rs 0))
+                        (emit! OP_NOT_V dst (slot-of (nth rs 0)) 0))
+
+                    (= op :bit-not)
+                    (if (int-routed? nid)
+                      (emit! OP_BIT_NOT_I dst (slot-of (nth rs 0)) 0)
+                      (do (ensure-boxed! (nth rs 0))
+                          (emit! OP_BIT_NOT_V dst (slot-of (nth rs 0)) 0)))
+
+                    (contains? int-cmp-opcodes op)
+                    (let [r0 (nth rs 0) r1 (nth rs 1)]
+                      (if (and (int-routed? r0) (int-routed? r1))
+                        (emit! (get int-cmp-opcodes op) dst (slot-of r0) (slot-of r1))
+                        (do (ensure-boxed! r0)
+                            (ensure-boxed! r1)
+                            (emit! (get boxed-bin-opcodes op) dst (slot-of r0) (slot-of r1)))))
+
+                    (contains? boxed-bin-opcodes op)
+                    (let [r0 (nth rs 0) r1 (nth rs 1)]
+                      (if (int-routed? nid)
+                        (emit! (get int-bin-opcodes op) dst (slot-of r0) (slot-of r1))
+                        (do (ensure-boxed! r0)
+                            (ensure-boxed! r1)
+                            (emit! (get boxed-bin-opcodes op) dst (slot-of r0) (slot-of r1)))))
+
+                    (= op :call)
+                    (let [callee (nth rs 0)
+                          argc   (dec nrs)]
+                      (ensure-boxed! callee)
+                      (cond
+                        (= argc 0)
+                        (emit! OP_CALL0 dst (slot-of callee) 0)
+
+                        (= argc 1)
+                        (let [a0 (nth rs 1)]
+                          (if (int-routed? a0)
+                            (emit! OP_CALL1_I dst (slot-of callee) (slot-of a0))
+                            (emit! OP_CALL1   dst (slot-of callee) (slot-of a0))))
+
+                        (= argc 2)
+                        (let [a0    (nth rs 1)
+                              a1    (nth rs 2)
+                              flags (+ (if (int-routed? a0) 1 0)
+                                       (if (int-routed? a1) 2 0))]
+                          (emit! OP_CALL2 dst (slot-of callee) (slot-of a0))
+                          (emit! 0 (slot-of a1) flags 0))
+
+                        :else
+                        (let [slots  (mapv (fn [r] (slot-of r)) (rest rs))
+                              is-int (mapv (fn [r] (int-routed? r)) (rest rs))
+                              cidx   (add-const! [slots is-int] false)]
+                          (emit! OP_CALL_N dst cidx (slot-of callee)))))
+
+                    (= op :set-var)
+                    (let [v0 (nth rs 0) v1 (nth rs 1)]
+                      (ensure-boxed! v0)
+                      (ensure-boxed! v1)
+                      (emit! OP_SET_VAR dst (slot-of v0) (slot-of v1)))
+
+                    (= op :def)
+                    (do (ensure-boxed! (nth rs 0))
+                        (if (= nrs 2)
+                          (do (ensure-boxed! (nth rs 1))
+                              (emit! OP_DEF2 dst (slot-of (nth rs 0)) (slot-of (nth rs 1))))
+                          (emit! OP_DEF1 dst (slot-of (nth rs 0)) 0)))
+
+                    (= op :make-closure)
+                    (emit! OP_MAKE_CLOSURE dst (slot-of (nth rs 0)) 0)
+
+                    (= op :push-closed)
+                    (let [v1 (nth rs 1)]
+                      (ensure-boxed! v1)
+                      (emit! OP_PUSH_CLOSED dst (slot-of (nth rs 0)) (slot-of v1)))
+
+                    (= op :try)
+                    (let [{:keys [has-handler has-finally]} aux
+                          body-s    (slot-of (nth rs 0))
+                          handler-s (when has-handler (slot-of (nth rs 1)))
+                          finally-s (if has-handler
+                                      (when has-finally (slot-of (nth rs 2)))
+                                      (when has-finally (slot-of (nth rs 1))))
+                          cidx      (add-const! {:body body-s
+                                                 :handler handler-s
+                                                 :finally finally-s} false)]
+                      (emit! OP_TRY dst cidx 0))
+
+                    :else
+                    (throw (str "ir.direct: compile-ir-fn unsupported op " op)))))))
+          ;; Emit block terminator
+          (cond
+            (= top :return)
+            (let [r0 (nth trefs 0)]
+              (emit! OP_RET (slot-of r0) (if (int-routed? r0) 1 0) 0))
+
+            (= top :branch)
+            (let [moves (edge-move-pairs taux)
+                  tgt   (ir/branch-target-target taux)]
+              (emit-moves! moves)
+              (when (not= tgt next-bid)
+                (emit-jmp! OP_JMP 0 0 [:block tgt])))
+
+            (= top :branch-if)
+            (let [tt       (ir/cond-target-true taux)
+                  et       (ir/cond-target-false taux)
+                  tt-tgt   (ir/branch-target-target tt)
+                  et-tgt   (ir/branch-target-target et)
+                  tt-moves (edge-move-pairs tt)
+                  et-moves (edge-move-pairs et)
+                  has-et-tramp? (not (empty? et-moves))
+                  et-lbl   (if has-et-tramp?
+                             (let [tid (swap! tramp-seq inc)]
+                               [:tramp tid])
+                             [:block et-tgt])]
+              (if fused-cmp-nid
+                (let [cop (d-op fused-cmp-nid f)
+                      crs (d-refs fused-cmp-nid f)]
+                  (emit-jmp! (get fusable-cmp-opcodes cop)
+                             (slot-of (nth crs 0))
+                             (slot-of (nth crs 1))
+                             et-lbl))
+                (let [c0 (nth trefs 0)]
+                  (ensure-boxed! c0)
+                  (emit-jmp! OP_BR_FALSE (slot-of c0) 0 et-lbl)))
+              (emit-moves! tt-moves)
+              (when (or has-et-tramp? (not= tt-tgt next-bid))
+                (emit-jmp! OP_JMP 0 0 [:block tt-tgt]))
+              (when has-et-tramp?
+                (mark-label! et-lbl)
+                (emit-moves! et-moves)
+                (when (not= et-tgt next-bid)
+                  (emit-jmp! OP_JMP 0 0 [:block et-tgt]))))
+
+            (or (= top :recur-fn) (= top :tail-call))
+            (let [pairs (loop [i 0 acc []]
+                          (if (>= i (count trefs))
+                            acc
+                            (let [a (nth trefs i)]
+                              (recur (inc i)
+                                     (conj acc {:dst      i
+                                                :dst-int? (contains? int-arg-slots i)
+                                                :src      (slot-of a)
+                                                :src-int? (int-routed? a)})))))]
+              (emit-moves! pairs)
+              (emit-jmp! OP_JMP 0 0 [:block (ir/entry-block f)]))
+
+            (nil? top) nil
+            :else (throw (str "ir.direct: unsupported terminator " top))))
+        (recur (inc bi))))
+    ;; Assemble code array with jump targets patched
+    (let [raw-insns @insns
+          lbl-map   @labels
+          nwords    (count raw-insns)
+          _         (when (>= nwords 65535)
+                      (throw (str "ir.direct: code exceeds 65535 words (" (ir/fn-name f) ")")))
+          code-arr  (long-array nwords)
+          ic-arr    (long-array (count @iconsts-vec))
+          c-arr     (object-array (count @consts-vec))]
+      (loop [i 0]
+        (when (< i (count @iconsts-vec))
+          (aset ic-arr i (long (nth @iconsts-vec i)))
+          (recur (inc i))))
+      (loop [i 0]
+        (when (< i (count @consts-vec))
+          (aset c-arr i (nth @consts-vec i))
+          (recur (inc i))))
+      (loop [i 0]
+        (when (< i nwords)
+          (let [ins  (nth raw-insns i)
+                kind (nth ins 0)
+                op   (nth ins 1)
+                a    (nth ins 2)
+                b    (nth ins 3)]
+            (if (= kind :raw)
+              (aset code-arr i (pack-inst op a b (nth ins 4)))
+              (let [lbl (nth ins 4)
+                    pc  (get lbl-map lbl)]
+                (when (nil? pc)
+                  (throw (str "ir.direct: unresolved jump label " lbl)))
+                (aset code-arr i (pack-inst op a b pc)))))
+          (recur (inc i))))
+      (->FlatCode code-arr ic-arr c-arr nregs arity int-args?))))
+
+;; --- Invocation helpers & public entrypoints ---------------------------
+
+(defn- get-boxed-code [cf]
+  (let [a (. cf boxed-code-atom)]
+    (or @a
+        (let [bc (compile-ir-fn (. cf ir-fn) false)]
+          (reset! a bc)
+          bc))))
+
+(defn- run-fc-0 [fc caps]
+  (let [nregs (. fc nregs)
+        vals  (object-array nregs)
+        ivals (long-array nregs)]
+    (run-flat (. fc code) (. fc iconsts) (. fc consts) vals ivals caps *max-steps*)))
+
+(defn- run-fc-1i [fc ^long x0 caps]
+  (let [nregs (. fc nregs)
+        vals  (object-array nregs)
+        ivals (long-array nregs)]
+    (aset ivals 0 x0)
+    (run-flat (. fc code) (. fc iconsts) (. fc consts) vals ivals caps *max-steps*)))
+
+(defn- run-fc-1v [fc x0 caps]
+  (let [nregs (. fc nregs)
+        vals  (object-array nregs)
+        ivals (long-array nregs)]
+    (aset vals 0 x0)
+    (run-flat (. fc code) (. fc iconsts) (. fc consts) vals ivals caps *max-steps*)))
+
+(defn- run-fc-2ii [fc ^long x0 ^long x1 caps]
+  (let [nregs (. fc nregs)
+        vals  (object-array nregs)
+        ivals (long-array nregs)]
+    (aset ivals 0 x0)
+    (aset ivals 1 x1)
+    (run-flat (. fc code) (. fc iconsts) (. fc consts) vals ivals caps *max-steps*)))
+
+(defn- run-fc-2vv [fc x0 x1 caps]
+  (let [nregs (. fc nregs)
+        vals  (object-array nregs)
+        ivals (long-array nregs)]
+    (aset vals 0 x0)
+    (aset vals 1 x1)
+    (run-flat (. fc code) (. fc iconsts) (. fc consts) vals ivals caps *max-steps*)))
+
+(defn- run-fc-3iii [fc ^long x0 ^long x1 ^long x2 caps]
+  (let [nregs (. fc nregs)
+        vals  (object-array nregs)
+        ivals (long-array nregs)]
+    (aset ivals 0 x0)
+    (aset ivals 1 x1)
+    (aset ivals 2 x2)
+    (run-flat (. fc code) (. fc iconsts) (. fc consts) vals ivals caps *max-steps*)))
+
+(defn- run-fc-3vvv [fc x0 x1 x2 caps]
+  (let [nregs (. fc nregs)
+        vals  (object-array nregs)
+        ivals (long-array nregs)]
+    (aset vals 0 x0)
+    (aset vals 1 x1)
+    (aset vals 2 x2)
+    (run-flat (. fc code) (. fc iconsts) (. fc consts) vals ivals caps *max-steps*)))
+
+(defn- run-fc-vec [fc args caps]
+  (let [nregs (. fc nregs)
+        vals  (object-array nregs)
+        ivals (long-array nregs)
+        nargs (count args)]
+    (loop [i 0]
+      (when (< i nargs)
+        (aset vals i (nth args i))
+        (recur (inc i))))
+    (run-flat (. fc code) (. fc iconsts) (. fc consts) vals ivals caps *max-steps*)))
 
 (defn eval-closed
-  "Execute IR function f against args, with `closed` supplying :load-closed by
-   index. Direct indexed execution: no chunk, no stack, no lowering step.
-   Uses transient vectors for efficiency — each instruction does one assoc!
-   instead of a persistent assoc, yielding 3-4x speedup."
+  "Execute IR function f against args with captured environment `closed`."
   [f args closed]
-  (let [;; The function's instruction table, resolved ONCE per call. eval-inst
-        ;; used to re-derive it as (:insts @f) on every instruction — an atom
-        ;; deref and a keyword lookup, each lowering to a trampoline, for a
-        ;; value that never changes during the call. NOTE: this is the inst
-        ;; TABLE (indexed by InstId); the `insts` bound inside the block loop
-        ;; below is that block's list of instruction IDs. Different things.
-        itbl      (:insts @f)
-        ;; Block table, likewise resolved once. d-binsts/d-bterm/d-bparams each
-        ;; re-walked (:X (nth (:blocks @f) bid)) — a deref, a keyword lookup, an
-        ;; nth and another keyword lookup — and they ran PER BLOCK ITERATION,
-        ;; which for a loop means per iteration of the user's loop. They were
-        ;; the top three allocation sites once eval-inst was fixed. Fetching
-        ;; the block once per step and reading its fields directly replaces
-        ;; three accessor calls with one nth.
-        btbl      (:blocks @f)]
-    (loop [bid   (ir/entry-block f)
-           ;; The per-call environment. Rebuilt only at a tail-call (below),
-           ;; where `args` changes; a branch keeps the same env, so this
-           ;; replaces the args-atom the loop used to thread.
-           env   (->EvalEnv itbl args closed)
-           ;; Indexed vector, pre-sized to the instruction count — this is
-           ;; fmpl's `values: Vec<Value>`. Slot i holds instruction i's result,
-           ;; so a read is a positional index rather than a hash lookup.
-           vals  (alloc-slots (ir/inst-count f))
-           steps 0]
-      (when (> steps *max-steps*)
-        (throw "ir.direct: step budget exhausted (malformed IR?)"))
-      (let [blk   (nth btbl bid)
-            insts (:insts blk)
-            ;; Straight-line body: each result lands at its OWN index, which is
-            ;; exactly what later instructions reference it by.
-            ;; Use assoc! on the transient; always use the RETURN value.
-            vals  (loop [i 0 v vals]
-                    (if (>= i (count insts))
-                      v
-                      (let [nid (nth insts i)]
-                        (recur (inc i) (assoc! v nid (eval-inst env v nid))))))
-            term  (:term blk)
-            tinst (nth itbl term)
-            top   (nth tinst 0)
-            trefs (nth tinst 1)
-            taux  (nth tinst 2)]
-        (cond
-          (= top :return)
-          (get vals (nth trefs 0))
-
-          (= top :branch)
-          (let [[next-bid v] (write-target-args! btbl vals taux)]
-            (recur next-bid env v (inc steps)))
-
-          (= top :branch-if)
-          (let [ct   taux
-                c    (get vals (nth trefs 0))
-                bt   (if c (ir/cond-target-true ct) (ir/cond-target-false ct))
-                [next-bid v] (write-target-args! btbl vals bt)]
-            (recur next-bid env v (inc steps)))
-
-          (= top :tail-call)
-          ;; tail-call: self-recursive call with new arguments. Refs are the
-          ;; new arg values already evaluated (stored in vals). A fresh env
-          ;; carries the new args; vals resets to a fresh all-nil transient;
-          ;; jump back to the entry block.
-          (let [new-args (vec (map (fn [r] (get vals r)) trefs))]
-            (recur (ir/entry-block f)
-                   (->EvalEnv itbl new-args closed)
-                   (alloc-slots (ir/inst-count f))
-                   (inc steps)))
-
-          :else (throw (str "ir.direct: unsupported terminator " top)))))))
+  (run-fc-vec (compile-ir-fn f false) args closed))
 
 (defn eval-fn
-  "Execute IR function f against args, with no captured environment. The
-   ordinary entry point; closures come in through invoke-value."
+  "Execute IR function f against args with no captured environment."
   [f args]
   (eval-closed f args []))
 
@@ -427,47 +1158,57 @@
               " — expected " qualifier expected)))
 
 (defn arity-checked
-  "Wrap an IR fn as a host callable that ENFORCES its declared arity.
-
-   The host-callable wrapper is necessarily (fn [& as] …) — that is the only
-   shape that can receive an arbitrary call — so the arity check the bytecode
-   path gets from its fixed-arity frame has to be reimposed here explicitly.
-   Without it every direct-path fn silently accepts any number of arguments:
-   (f 1 2 3) against [x] binds x=1 and drops the rest instead of raising, so
-   a suite's arity-error tests turn into wrong answers rather than failures.
-
-   Variadic convention follows build.lg's final-flat-args: the rest symbol
-   OCCUPIES a slot, so arity counts it and the fixed params number arity-1.
-   The rest arg is packed as a seq, nil when empty, matching Clojure."
+  "Wrap an IR fn as a host callable that enforces its declared arity and
+   pre-compiles flat instruction arrays once at creation time."
   [f caps]
   (let [arity     (ir/fn-arity f)
         variadic? (ir/fn-variadic? f)
-        fixed     (if variadic? (dec arity) arity)
-        raw       (if variadic?
-                    (fn [& as]
-                      (let [as (vec as) n (count as)]
-                        (when (< n fixed) (arity-error f n fixed "at least "))
-                        (eval-closed f
-                                     (conj (vec (take fixed as)) (seq (drop fixed as)))
-                                     caps)))
-                    (fn [& as]
-                      (let [as (vec as) n (count as)]
-                        (when (not= n fixed) (arity-error f n fixed ""))
-                        (eval-closed f as caps))))]
-    ;; Re-declare the arity the wrapper erased. `raw` must be (fn [& as] …) to
-    ;; receive an arbitrary call, but that reports Arity() -1/variadic, which
-    ;; MakeMultiArity reads as a rest-arm — collapsing every arm of a
-    ;; multi-arity fn into ma.rest. with-arity restores the declared shape so
-    ;; the dispatcher can file each arm correctly. The explicit checks above
-    ;; still stand: a NativeFn's declared arity drives DISPATCH, it is not
-    ;; enforced on invoke, so dropping them would re-open the hole.
-    (with-arity raw fixed variadic?)))
+        fixed     (if variadic? (dec arity) arity)]
+    (cond
+      (and (not variadic?) (= fixed 0))
+      (let [fc (compile-ir-fn f false)]
+        (fn [] (run-fc-0 fc caps)))
+
+      (and (not variadic?) (= fixed 1))
+      (let [int-fc (compile-ir-fn f true)
+            cf     (->CompiledFn f fixed false int-fc (atom nil))]
+        (fn [x0]
+          (if (int? x0)
+            (run-fc-1i int-fc x0 caps)
+            (run-fc-1v (get-boxed-code cf) x0 caps))))
+
+      (and (not variadic?) (= fixed 2))
+      (let [int-fc (compile-ir-fn f true)
+            cf     (->CompiledFn f fixed false int-fc (atom nil))]
+        (fn [x0 x1]
+          (if (and (int? x0) (int? x1))
+            (run-fc-2ii int-fc x0 x1 caps)
+            (run-fc-2vv (get-boxed-code cf) x0 x1 caps))))
+
+      (and (not variadic?) (= fixed 3))
+      (let [int-fc (compile-ir-fn f true)
+            cf     (->CompiledFn f fixed false int-fc (atom nil))]
+        (fn [x0 x1 x2]
+          (if (and (int? x0) (int? x1) (int? x2))
+            (run-fc-3iii int-fc x0 x1 x2 caps)
+            (run-fc-3vvv (get-boxed-code cf) x0 x1 x2 caps))))
+
+      :else
+      (let [fc (compile-ir-fn f false)
+            raw (if variadic?
+                  (fn [& as]
+                    (let [as (vec as) n (count as)]
+                      (when (< n fixed) (arity-error f n fixed "at least "))
+                      (run-fc-vec fc
+                                  (conj (vec (take fixed as)) (seq (drop fixed as)))
+                                  caps)))
+                  (fn [& as]
+                    (let [as (vec as) n (count as)]
+                      (when (not= n fixed) (arity-error f n fixed ""))
+                      (run-fc-vec fc as caps))))]
+        (with-arity raw fixed variadic?)))))
 
 (defn make-invoker
-  "Wrap an IR function as an ordinary callable, so a var can be bound to it
-   exactly as *ir-compile* binds one to chunk->fn's result. Embedding the
-   VALUE in the emitted (def name <fn>) form is what the defn macro already
-   does for the bytecode path — no quasi-quote splicing is involved, which is
-   the trap that makes this look harder than it is."
+  "Wrap an IR function as a compiled callable for *ir-direct* defns."
   [f]
   (arity-checked f []))

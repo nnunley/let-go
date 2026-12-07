@@ -854,6 +854,17 @@ func cBreakStmt() (vm.Value, error) {
 	return box(&ast.BranchStmt{Tok: token.BREAK}), nil
 }
 
+func cBreakLabelStmt(nameV vm.Value) (vm.Value, error) {
+	name, err := asString(nameV)
+	if err != nil {
+		return vm.NIL, err
+	}
+	if !validIdent(name) {
+		return vm.NIL, fmt.Errorf("gogen/break-label-stmt: %q is not a valid identifier", name)
+	}
+	return box(&ast.BranchStmt{Tok: token.BREAK, Label: ast.NewIdent(name)}), nil
+}
+
 func cLabelStmt(nameV, stmtV vm.Value) (vm.Value, error) {
 	name, err := asString(nameV)
 	if err != nil {
@@ -2411,6 +2422,7 @@ func installGogenNS() {
 		mk(wrap1Named("goto-stmt", cGotoStmt)),
 		mk(wrap0Named("continue-stmt", cContinueStmt)),
 		mk(wrap0Named("break-stmt", cBreakStmt)),
+		mk(wrap1Named("break-label-stmt", cBreakLabelStmt)),
 
 		mk(wrap2Named("unary", cUnary)),
 		mk(wrap2Named("index", cIndex)),

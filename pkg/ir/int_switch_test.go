@@ -87,9 +87,11 @@ func TestIntSwitchInsideLoopLowersToForSwitch(t *testing.T) {
 		t.Errorf("unexpected goto fallback in structured loop+switch\n--- go ---\n%s", src)
 	}
 	for _, want := range []string{
+		"_loop",
 		"for {",
 		"switch op {",
 		"case 0:",
+		"break _loop",
 		"case 1:",
 		"case 2:",
 	} {
