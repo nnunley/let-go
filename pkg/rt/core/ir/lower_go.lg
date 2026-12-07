@@ -2339,6 +2339,33 @@
 (defn- mark-call-err-used! []
   (when *call-err-used* (reset! *call-err-used* true)))
 
+;; Bound inside hoisted loops to the bool local name ("__primsIntact") so
+;; guarded native calls/array intrinsics check the cached local instead of
+;; hitting the atomic rt.NativePrimsIntact() on every iteration. Rebound to
+;; nil in every lower-body so nested closures do not capture the outer local.
+(def ^:dynamic *prims-intact-var* nil)
+(def ^:dynamic *prims-intact-var-used* nil)
+(def ^:dynamic *prims-intact-loop-read* nil)
+
+(defn- native-prims-intact-expr []
+  (if *prims-intact-var*
+    (do
+      (when *prims-intact-var-used* (reset! *prims-intact-var-used* true))
+      (when *prims-intact-loop-read* (reset! *prims-intact-loop-read* true))
+      (gogen/ident *prims-intact-var*))
+    (gogen/call (gogen/field-sel (gogen/ident "rt") "NativePrimsIntact") [])))
+
+(defn- refresh-prims-intact-stmt
+  ([] (refresh-prims-intact-stmt (or *prims-intact-var* "__primsIntact")))
+  ([var-name]
+   (gogen/assign "=" (gogen/ident var-name)
+                 (gogen/call (gogen/field-sel (gogen/ident "rt") "NativePrimsIntact") []))))
+
+(defn- maybe-refresh-prims-intact [stmts]
+  (if (and stmts *prims-intact-var*)
+    (conj (vec stmts) (refresh-prims-intact-stmt))
+    stmts))
+
          ;; Typed direct-call result/error temps (tr<nid>/te<nid>) must be FUNCTION-scoped
          ;; `var` decls, not inline `:=`. The body is a goto-CFG; a `goto` that jumps over
          ;; an in-scope `:=` declaration is illegal Go ("goto jumps over declaration").
@@ -2552,10 +2579,7 @@
                 ;; let-go siblings (non-:native?) keep the unguarded direct
                 ;; call.
                 root-guard (when (:native? entry)
-                             (gogen/call (gogen/field-sel
-                                           (gogen/ident "rt")
-                                           "NativePrimsIntact")
-                                         []))]
+                             (native-prims-intact-expr))]
             (if (and (empty? guard-idx) (nil? root-guard))
               ;; No guards: today's flat emission, byte-identical.
               (typed-call-result-stmts f nid target entry arg-exprs)
@@ -2711,6 +2735,18 @@
          ;; rt.InvokeValue. Unbound => off.
 (def ^:dynamic *deftype-ctors* nil)
 
+;; Map {ctor-name -> [lat-type-or-nil ...]} for deftypes that have at least one
+;; typed field. When present, _T expects typed Go params matching those fields.
+(def ^:dynamic *deftype-ctor-field-types* nil)
+
+(def ^:private boxed-assert-vm-types
+  {"vm.Float"       "FloatType"
+   "vm.Int"         "IntType"
+   "vm.String"      "StringType"
+   "vm.Boolean"     "BooleanType"
+   "vm.Char"        "CharType"
+   "*vm.TypedArray" "TypedArrayType"})
+
 (defn- ctor-call-stmts [f closed-exprs nid]
   "If this :call's callee is a registered deftype constructor, emit a direct
    call to the native constructor _T(args...). Returns the stmt vector, or nil."
@@ -2719,20 +2755,85 @@
       (when (seq refs)
         (let [callee (first refs)]
           (when (= :load-var (ir/op callee f))
-            (let [vname (name (symbol (ir/aux callee f)))
-                  sname (get *deftype-ctors* vname)]
+            (let [vname  (name (symbol (ir/aux callee f)))
+                  sname  (get *deftype-ctors* vname)
+                  ftypes (when *deftype-ctor-field-types*
+                           (get *deftype-ctor-field-types* vname))]
               (when sname
-                (let [arg-exprs (mapv (fn [rid] (box-as-value f closed-exprs rid)) (rest refs))]
-                  (when (every? identity arg-exprs)
-                    ;; A deftype constructor is pure (struct allocation, no side
-                    ;; effects), so a dead result needs NO statement — dropping
-                    ;; it elides the `_ = _T(args)` wart left when a dead
-                    ;; duplicate ctor node survives (CSE never merges :call
-                    ;; nodes; DCE keeps them, assuming calls may be effectful).
-                    (if (live? f nid)
-                      [(gogen/assign "=" (value-ident f nid)
-                                     (gogen/call (gogen/ident (str "_" sname)) arg-exprs))]
-                      [])))))))))))
+                (let [args (vec (rest refs))]
+                  (if (or (nil? ftypes) (every? nil? ftypes))
+                    (let [arg-exprs (mapv (fn [rid] (box-as-value f closed-exprs rid)) args)]
+                      (when (every? identity arg-exprs)
+                        ;; A deftype constructor is pure (struct allocation, no side
+                        ;; effects), so a dead result needs NO statement — dropping
+                        ;; it elides the `_ = _T(args)` wart left when a dead
+                        ;; duplicate ctor node survives.
+                        (if (live? f nid)
+                          [(gogen/assign "=" (value-ident f nid)
+                                         (gogen/call (gogen/ident (str "_" sname)) arg-exprs))]
+                          [])))
+                    (when (= (count args) (count ftypes))
+                      (let [descs (loop [i 0 out []]
+                                    (if (< i (count args))
+                                      (let [rid (nth args i)
+                                            ft  (nth ftypes i)
+                                            tspec (if ft (go-type-spec ft) "vm.Value")
+                                            d   (coerce-arg-to-type f closed-exprs rid tspec ft)]
+                                        (if (nil? d)
+                                          nil
+                                          (recur (inc i) (conj out d))))
+                                      out))]
+                        (when descs
+                          (let [guard-idx (filterv (fn [i] (some? (:guard (nth descs i))))
+                                                   (range (count descs)))
+                                guard-stmts
+                                (when (or (empty? guard-idx) (function-needs-error? f))
+                                  (loop [rem guard-idx out []]
+                                    (if (empty? rem)
+                                      out
+                                      (let [i     (first rem)
+                                            g     (:guard (nth descs i))
+                                            vtype (get boxed-assert-vm-types (:assert-spec g))]
+                                        (when vtype
+                                          (let [tname (str "tc" nid "_" i)
+                                                kname (str "tck" nid "_" i)
+                                                val   (gogen/ident tname)
+                                                ok    (gogen/ident kname)
+                                                _     (register-typed-call-temp! tname (:assert-spec g))
+                                                _     (register-typed-call-temp! kname "bool")
+                                                assert-s (gogen/multi-assign "=" [val ok]
+                                                           [(gogen/type-assert (:boxed g) (gogen/type (:assert-spec g)))])
+                                                fail-cond (if-let [k (:kind g)]
+                                                            (gogen/binary "||"
+                                                              (gogen/unary "!" ok)
+                                                              (gogen/binary "!="
+                                                                (gogen/call (gogen/field-sel val "Kind") [])
+                                                                (vm-sel k)))
+                                                            (gogen/unary "!" ok))
+                                                err-s (gogen/if-stmt nil fail-cond
+                                                        [(gogen/return-stmt
+                                                           [(error-return-zero f)
+                                                            (vm-call "NewTypeError"
+                                                                     [(:boxed g)
+                                                                      (gogen/string-lit "passed to typed deftype field expecting")
+                                                                      (vm-sel vtype)])])]
+                                                        nil)]
+                                            (recur (rest rem) (into out [assert-s err-s]))))))))]
+                            (when guard-stmts
+                              (let [arg-exprs (mapv (fn [i]
+                                                      (let [d (nth descs i)]
+                                                        (if-let [g (:guard d)]
+                                                          (let [v (gogen/ident (str "tc" nid "_" i))]
+                                                            (if-let [c (:conv g)]
+                                                              (gogen/call (gogen/ident c) [v])
+                                                              v))
+                                                          (:expr d))))
+                                                    (range (count descs)))]
+                                (if (live? f nid)
+                                  (conj guard-stmts
+                                        (gogen/assign "=" (value-ident f nid)
+                                                      (gogen/call (gogen/ident (str "_" sname)) arg-exprs)))
+                                  guard-stmts)))))))))))))))))
 
          ;; Protocol-method registry: a set of method names (let-go names, e.g.
          ;; #{"area"}) bound during the :go pass. A call (area recv) whose receiver is a
@@ -3127,7 +3228,7 @@
         (when typed
           (when-let [fallback (trampoline-call-stmts f closed-exprs nid target refs)]
             [(gogen/if-stmt nil
-               (gogen/call (gogen/field-sel (gogen/ident "rt") "NativePrimsIntact") [])
+               (native-prims-intact-expr)
                typed fallback)]))))))
 
 (defn- call-assign-stmts [f closed-exprs nid]
@@ -3135,8 +3236,8 @@
     (array-intrinsic-call-stmts f closed-exprs nid)
     (list-intrinsic-call-stmts f closed-exprs nid)
     (ctor-call-stmts f closed-exprs nid)
-    (devirtual-call-stmts f closed-exprs nid)
-    (defmulti-call-stmts f closed-exprs nid)
+    (maybe-refresh-prims-intact (devirtual-call-stmts f closed-exprs nid))
+    (maybe-refresh-prims-intact (defmulti-call-stmts f closed-exprs nid))
     (let [refs      (ir/refs nid f)
           arg-count (count (rest refs))
           target    (if (live? f nid)
@@ -3145,14 +3246,15 @@
           candidate (lookup-direct-candidate f (first refs) arg-count)
           entry     (direct-callable-entry candidate)
           direct    (when entry (emit-typed-direct-call f closed-exprs nid target refs entry))]
-      (or direct
-          (do
-            (when candidate
-              (-warn-reflection!
-                (ir/source-infos nid f)
-                :direct-native-fallback
-                "known direct/native candidate could not be lowered; using runtime dispatch"))
-            (trampoline-call-stmts f closed-exprs nid target refs))))))
+      (maybe-refresh-prims-intact
+        (or direct
+            (do
+              (when candidate
+                (-warn-reflection!
+                  (ir/source-infos nid f)
+                  :direct-native-fallback
+                  "known direct/native candidate could not be lowered; using runtime dispatch"))
+              (trampoline-call-stmts f closed-exprs nid target refs)))))))
 
 (defn- try-assign-stmts [f closed-exprs nid]
   "Lower a :try op (guarded region) to straight-line Go.
@@ -3261,7 +3363,7 @@
               [invoke-body
                (gogen/if-stmt nil (gogen/binary "!=" bodyE nilx) [(ret-err bodyE)] nil)
                (gogen/assign "=" target bodyV)])]
-        [(gogen/block-stmt stmts)]))))
+        (maybe-refresh-prims-intact [(gogen/block-stmt stmts)])))))
 
          ;; Register :try's lower facet with the op catalog machinery. The body
          ;; (try-assign-stmts) needs this namespace's emission helpers, so it stays
@@ -3304,10 +3406,11 @@
                                                         [target meta-x])))
                          has-val    (conj (gogen/expr-stmt
                                             (gogen/call (gogen/field-sel target "SetRoot") [valx]))))]
-        (if (seq stmts)
-          stmts
-          ;; 1-arg (def x), not live, no meta: bare side-effecting intern.
-          [(gogen/expr-stmt intern)])))))
+        (maybe-refresh-prims-intact
+          (if (seq stmts)
+            stmts
+            ;; 1-arg (def x), not live, no meta: bare side-effecting intern.
+            [(gogen/expr-stmt intern)]))))))
 
 (defn- lower-inst-stmts [f closed-exprs nid]
   (let [op  (ir/op nid f)
@@ -3378,13 +3481,14 @@
             varx (value-expr f closed-exprs (nth refs 0))
             valx (box-as-value f closed-exprs (nth refs 1))]
         (when (and varx valx)
-          [(gogen/if-stmt nil
-             (gogen/unary "!"
-               (gogen/call (gogen/field-sel (gogen/ident "ec") "SetBinding")
-                           [varx valx]))
-             [(gogen/expr-stmt
-                (gogen/call (gogen/field-sel varx "SetRoot") [valx]))]
-             nil)]))
+          (maybe-refresh-prims-intact
+            [(gogen/if-stmt nil
+               (gogen/unary "!"
+                 (gogen/call (gogen/field-sel (gogen/ident "ec") "SetBinding")
+                             [varx valx]))
+               [(gogen/expr-stmt
+                  (gogen/call (gogen/field-sel varx "SetRoot") [valx]))]
+               nil)])))
       :else nil)))
 
 (defn- lower-block-stmts [f closed-exprs bid]
@@ -3414,22 +3518,43 @@
     (when (and inst-stmts term-stmts)
       (vec (concat label-stmts inst-stmts term-stmts)))))
 
+(defn- ctor-call-error-free? [nid f vname]
+  (let [ftypes (when *deftype-ctor-field-types*
+                 (get *deftype-ctor-field-types* vname))]
+    (if (or (nil? ftypes) (every? nil? ftypes))
+      true
+      (let [args (vec (rest (ir/refs nid f)))]
+        (and (= (count args) (count ftypes))
+             (loop [i 0]
+               (if (= i (count ftypes))
+                 true
+                 (let [ft (nth ftypes i)]
+                   (if (nil? ft)
+                     (recur (inc i))
+                     (let [rid (nth args i)
+                           at  (ir/type-of rid f)
+                           ok? (if-let [want (array-elem-kind ft)]
+                                 (= want (array-elem-kind at))
+                                 (= (go-type-spec at) (go-type-spec ft)))]
+                       (if ok? (recur (inc i)) false)))))))))))
+
 (defn- call-error-free? [nid f]
   "True when a :call node lowers to an error-free Go call: a deftype
    constructor (callee in *deftype-ctors*), or a total devirtualized protocol
    method (callee in *protocol-methods* with a non-error sig in *protocol-method-sigs*).
-   Constructors emit _T(args) returning a concrete pointer with no error.
-   Total protocol-method devirtual calls emit `x = recv.M(ec)` (single value).
-   Mirrors the actual emission in ctor-call-stmts / devirtual-call-stmts so
-   needs-error? agrees with what call lowering actually emits. Registries
-   unbound => always false (pre-existing behavior: every :call is error-producing)."
+   Constructors emit _T(args) returning a concrete pointer with no error when
+   any typed fields are satisfied statically. Total protocol-method devirtual calls
+   emit `x = recv.M(ec)` (single value). Mirrors ctor-call-stmts / devirtual-call-stmts."
   (let [refs (ir/refs nid f)]
     (and (seq refs)
          (= :load-var (ir/op (first refs) f))
          (let [vname (name (symbol (ir/aux (first refs) f)))]
            (or
              ;; deftype constructor: _T(args) returns concrete ptr, no error
-             (and *deftype-ctors* (contains? *deftype-ctors* vname))
+             ;; unless a typed field requires a checked runtime coercion.
+             (and *deftype-ctors*
+                  (contains? *deftype-ctors* vname)
+                  (ctor-call-error-free? nid f vname))
              ;; total protocol method: devirtual call emits `x = recv.M(ec)`
              (and *protocol-methods* (contains? *protocol-methods* vname)
                   (let [sig (get *protocol-method-sigs* (go-export-name vname))]
@@ -3965,6 +4090,44 @@
   ;; default body. Avoid shadowing any source/local identifier referenced there.
   (fresh-local-name f nil (str "_kw" bid)))
 
+(defn- tree-block-ids [node]
+  (if (nil? node)
+    []
+    (let [[kind & args] node]
+      (case kind
+        :return     [(first args)]
+        :tail       [(first args)]
+        :seq        (into [(first args)] (tree-block-ids (nth args 2)))
+        :if         (let [[bid _ _ t e c] args]
+                      (into [bid] (mapcat tree-block-ids [t e c])))
+        :switch     (let [[bid _ arms _ d c] args]
+                      (into [bid] (concat (mapcat (fn [a] (tree-block-ids (nth a 2))) arms)
+                                          (tree-block-ids d)
+                                          (tree-block-ids c))))
+        :int-switch (let [[bid _ arms _ d c] args]
+                      (into [bid] (concat (mapcat (fn [a] (tree-block-ids (nth a 2))) arms)
+                                          (tree-block-ids d)
+                                          (tree-block-ids c))))
+        :loop       (let [[_ b c] args]
+                      (vec (concat (tree-block-ids b) (tree-block-ids c))))
+        []))))
+
+(defn- loop-may-use-prims-guard? [f body-node]
+  (some (fn [bid]
+          (some (fn [nid]
+                  (when (= :call (ir/op nid f))
+                    (let [refs (ir/refs nid f)]
+                      (when (seq refs)
+                        (let [nn (load-var-ns+name f (first refs))]
+                          (or (and nn
+                                   (= "clojure.core" (first nn))
+                                   (contains? #{"aget" "aset" "alength"} (second nn)))
+                              (let [e (direct-callable-entry
+                                        (lookup-direct-candidate f (first refs) (dec (count refs))))]
+                                (and e (:native? e)))))))))
+                (ir/block-insts bid f)))
+        (tree-block-ids body-node)))
+
 (defn- lower-tree [f closed-exprs node]
   "Lower a structurized control tree to Go statements.
    Returns a vector of statements or nil to force whole-fn fallback."
@@ -4124,14 +4287,31 @@
 
         :loop
         (let [[h body-node cont-node] args
-              lbl   (str "_loop" h)
-              used? (atom false)]
-          (when-let [body-stmts (binding [*enclosing-loop-label* lbl
-                                          *enclosing-loop-label-used?* used?
-                                          *inside-switch?* false]
-                                  (lower-tree f closed-exprs body-node))]
+              lbl        (str "_loop" h)
+              used?      (atom false)
+              hoist?     (and (nil? *prims-intact-var*)
+                              (loop-may-use-prims-guard? f body-node))
+              loop-read? (atom false)
+              body-stmts (binding [*enclosing-loop-label* lbl
+                                   *enclosing-loop-label-used?* used?
+                                   *inside-switch?* false
+                                   *prims-intact-var* (if hoist? "__primsIntact" *prims-intact-var*)
+                                   *prims-intact-loop-read* (if hoist? loop-read? *prims-intact-loop-read*)]
+                           (lower-tree f closed-exprs body-node))
+              body-stmts (if (and hoist? body-stmts (not @loop-read?))
+                           (do (reset! used? false)
+                               (binding [*enclosing-loop-label* lbl
+                                         *enclosing-loop-label-used?* used?
+                                         *inside-switch?* false
+                                         *prims-intact-var* nil
+                                         *prims-intact-loop-read* nil]
+                                 (lower-tree f closed-exprs body-node)))
+                           body-stmts)]
+          (when body-stmts
             (let [raw-for  (gogen/for-stmt nil nil nil body-stmts)
-                  for-stmt [(if @used? (gogen/label-stmt lbl raw-for) raw-for)]
+                  for-stmt (cond-> []
+                             (and hoist? @loop-read?) (conj (refresh-prims-intact-stmt "__primsIntact"))
+                             true (conj (if @used? (gogen/label-stmt lbl raw-for) raw-for)))
                   cont-stmts (lower-tree f closed-exprs cont-node)]
               (if cont-stmts
                 (vec (concat for-stmt cont-stmts))
@@ -4193,7 +4373,10 @@
   ([f] (lower-body f nil))
   ([f closed-exprs]
    (binding [*call-err-used* (atom false)
-             *typed-call-temps* (atom [])]
+             *typed-call-temps* (atom [])
+             *prims-intact-var* nil
+             *prims-intact-var-used* (atom false)
+             *prims-intact-loop-read* nil]
      (let [needs-error?     (function-needs-error? f)
            needs-recur-fn? (function-needs-recur-fn? f)
            ;; Build the body FIRST (inside the *call-err-used* binding) so we
@@ -4214,6 +4397,7 @@
            ;; clear absorption, and recompute all derived caches for the full CFG
            ;; before goto emission or strict-mode bytecode fallback.
            _                 (when (and structured? (nil? structured-body))
+                               (reset! *prims-intact-var-used* false)
                                (swap! f assoc :live initial-live)
                                (prepare-lower-body-metadata! f st-result false))
            ;; Strict mode: refuse the goto-CFG drift path outright. Metadata has
@@ -4262,6 +4446,9 @@
                                 (conj acc (gogen/var-decl nm (gogen/type go-type) nil)))
                               decls1
                               (distinct @*typed-call-temps*))
+               decls1 (if @*prims-intact-var-used*
+                        (conj decls1 (gogen/var-decl "__primsIntact" (gogen/type "bool") nil))
+                        decls1)
                [arg-decls arg-inits] (if needs-recur-fn?
                                        (arg-local-decls f)
                                        [[] []])
@@ -4979,19 +5166,21 @@
 
 (defn lower-deftype-struct [decl]
   "Lower a :deftype capture to Go struct + constructor.
-   Input: {:decl-kind :deftype :name 'Square :fields '[side] :impls [...]}
+   Input: {:decl-kind :deftype :name 'Square :fields '[side] :field-types [lat-or-nil ...] :impls [...]}
    Output: {:status :lowered :decls [<type-decl> <func-decl>]}"
   (let [struct-name (go-export-name (:name decl))
         field-names (:fields decl)
+        field-types (or (:field-types decl) (vec (repeat (count field-names) nil)))
+        field-specs (mapv (fn [ft] (or (when ft (go-type-spec ft)) "vm.Value")) field-types)
         ;; Build the embedded vm.RecordBase field
         record-base-embed (gogen/embed-field (gogen/type "vm.RecordBase"))
         ;; Build named fields for each declared field. Field names are munged
         ;; (go-name) to valid Go identifiers — a Lisp field like `the-side`
         ;; becomes the_side — consistently with the ctor params, composite-lit
         ;; keys, and the (. obj field) selector emitted by the :dot lowering.
-        named-fields (mapv (fn [fld]
-                             (gogen/field-decl (go-name (str fld)) (gogen/type "vm.Value") ""))
-                           field-names)
+        named-fields (mapv (fn [fld spec]
+                             (gogen/field-decl (go-name (str fld)) (gogen/type spec) ""))
+                           field-names field-specs)
         ;; All fields: RecordBase first, then named fields
         all-fields (into [record-base-embed] named-fields)
         ;; Build struct type
@@ -4999,13 +5188,13 @@
         ;; Build type declaration
         type-decl (gogen/type-decl struct-name struct-type)
 
-        ;; Build constructor function: func _Square(side vm.Value) *Square
+        ;; Build constructor function: func _Square(side <spec>) *Square
         ;; (returns the concrete pointer so constructor-call sites can bind it
         ;; to a *T local and devirtualize method dispatch).
         ctor-name (str "_" struct-name)
-        ctor-params (mapv (fn [fld]
-                            (gogen/param (go-name (str fld)) (gogen/type "vm.Value")))
-                          field-names)
+        ctor-params (mapv (fn [fld spec]
+                            (gogen/param (go-name (str fld)) (gogen/type spec)))
+                          field-names field-specs)
         ctor-result [(gogen/result (gogen/type (str "*" struct-name)))]
         ;; Build the composite literal: &Square{RecordBase: vm.RecordBase{TypeName: "Square"}, side: side, ...}
         record-base-lit (gogen/composite-lit (gogen/type "vm.RecordBase")

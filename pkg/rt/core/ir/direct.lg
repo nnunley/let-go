@@ -63,8 +63,9 @@
   (let [bad (unsupported-ops f)]
     (if (empty? bad)
       :ok
-      (throw (str "ir/direct: unsupported op for direct execution: "
-                  (first (seq bad)))))))
+      (let [op (first (seq bad))]
+        (throw (ex-info (str "ir/direct: unsupported op for direct execution: " op)
+                        {:fn :ir.direct/check-fn :type (type op) :value op}))))))
 
 ;; --- Opcodes & packing ------------------------------------------------
 ;; Hot opcodes 0..28 live directly in run-flat's loop switch (using literal
@@ -153,11 +154,11 @@
                   (bit-or (bit-shift-left (bit-and b 65535) 24)
                           (bit-shift-left (bit-and c 65535) 40)))))
 
-(deftype FlatCode [code iconsts consts nvals nivals frame-stride nargs int-args? has-self-call?])
+(deftype FlatCode [^longs code ^longs iconsts ^objects consts ^long nvals ^long nivals ^long frame-stride ^long nargs int-args? has-self-call?])
 
 (deftype CompiledFn [ir-fn arity variadic? int-code boxed-code-atom])
 
-(deftype RegStack [vals ivals frames])
+(deftype RegStack [^objects vals ^longs ivals ^longs frames])
 
 (declare compile-ir-fn)
 (declare arity-checked)
@@ -209,14 +210,11 @@
 (defn- aset-i! [^longs arr ^long idx ^long v]
   (aset arr idx v))
 
-(defn- st-vals   [st] (. st vals))
-(defn- st-ivals  [st] (. st ivals))
-(defn- st-frames [st] (. st frames))
-
 ;; --- Rare / fallback interpreter helpers -------------------------------
 
 (defn- budget-exceeded! []
-  (throw "ir.direct: step budget exhausted (malformed IR?)"))
+  (throw (ex-info "ir.direct: step budget exhausted (malformed IR?)"
+                  {:fn :ir.direct/budget-exceeded! :type (type *max-steps*) :value *max-steps*})))
 
 (defn- rare-binop [^long op a b]
   (cond
@@ -236,7 +234,8 @@
     (= op 58) (bit-shift-left a b)
     (= op 59) (bit-shift-right a b)
     (= op 60) (unsigned-bit-shift-right a b)
-    :else (throw (str "ir.direct: illegal rare binary op " op))))
+    :else (throw (ex-info (str "ir.direct: illegal rare binary op " op)
+                          {:fn :ir.direct/rare-binop :type (type op) :value op}))))
 
 (defn- exec-rare!
   "Execute cold or multi-word 1-word opcodes outside run-flat's hot switch so
@@ -323,7 +322,8 @@
       (and (>= op 45) (<= op 60))
       (aset vals da (rare-binop op (aget vals db) (aget vals dc)))
       :else
-      (throw (str "ir.direct: illegal opcode " op)))
+      (throw (ex-info (str "ir.direct: illegal opcode " op)
+                      {:fn :ir.direct/exec-rare! :type (type op) :value op})))
     nil))
 
 ;; --- Hot flat interpreter loop -----------------------------------------
@@ -1204,7 +1204,8 @@
                     (and (:dst-int? p) (:src-int? p)) OP_MOV_I
                     (and (not (:dst-int? p)) (:src-int? p)) OP_BOX_I
                     (and (not (:dst-int? p)) (not (:src-int? p))) OP_MOV_V
-                    :else (throw "ir.direct: internal error moving boxed slot into int slot")))]
+                    :else (throw (ex-info "ir.direct: internal error moving boxed slot into int slot"
+                                          {:fn :ir.direct/sequence-parallel-moves :type (type p) :value p}))))]
     (loop [rem pending out []]
       (if (empty? rem)
         out
@@ -1531,7 +1532,8 @@
                       (emit! OP_TRY dst cidx 0))
 
                     :else
-                    (throw (str "ir.direct: compile-ir-fn unsupported op " op)))))))
+                    (throw (ex-info (str "ir.direct: compile-ir-fn unsupported op " op)
+                                    {:fn :ir.direct/compile-ir-fn :type (type op) :value op})))))))
           ;; Emit block terminator
           (cond
             (= top :return)
@@ -1589,7 +1591,8 @@
               (emit-jmp! OP_JMP 0 0 [:block (ir/entry-block f)]))
 
             (nil? top) nil
-            :else (throw (str "ir.direct: unsupported terminator " top))))
+            :else (throw (ex-info (str "ir.direct: unsupported terminator " top)
+                                  {:fn :ir.direct/compile-ir-fn :type (type top) :value top}))))
         (recur (inc bi))))
     ;; Assemble code array with jump targets patched
     (let [raw-insns @insns
@@ -1601,7 +1604,8 @@
                         :else (+ max-v 1))
           frame-stride (max final-nvals nivals 1)
           _         (when (or (>= frame-stride 65535) (>= nwords 65535))
-                      (throw (str "ir.direct: function exceeds 65535 limit (" (ir/fn-name f) ")")))
+                      (throw (ex-info (str "ir.direct: function exceeds 65535 limit (" (ir/fn-name f) ")")
+                                      {:fn :ir.direct/compile-ir-fn :type (type frame-stride) :value [frame-stride nwords]})))
           code-arr  (long-array nwords)
           ic-arr    (long-array (count @iconsts-vec))
           c-arr     (object-array (count @consts-vec))]
@@ -1625,12 +1629,13 @@
               (let [lbl (nth ins 4)
                     pc  (get lbl-map lbl)]
                 (when (nil? pc)
-                  (throw (str "ir.direct: unresolved jump label " lbl)))
+                  (throw (ex-info (str "ir.direct: unresolved jump label " lbl)
+                                  {:fn :ir.direct/compile-ir-fn :type (type lbl) :value lbl})))
                 (aset code-arr i (pack-inst op a b pc)))))
           (recur (inc i))))
       (->FlatCode code-arr ic-arr c-arr final-nvals nivals frame-stride arity int-args? has-self-call?))))
 
-;; --- Invocation helpers & public entrypoints ---------------------------
+  ;; --- Invocation helpers & public entrypoints ---------------------------
 
 (defn- get-boxed-code [cf]
   (let [a (. cf boxed-code-atom)]
@@ -1641,7 +1646,7 @@
 
 (defn- run-fc-exec
   "Run FlatCode on pre-populated pooled or fresh stack arrays and return result."
-  [fc vals ivals frames st-or-nil self-arity self-fn caps]
+  [fc ^objects vals ^longs ivals ^longs frames st-or-nil ^long self-arity self-fn caps]
   (let [res (run-flat (. fc code) (. fc iconsts) (. fc consts)
                       vals ivals frames
                       (. fc frame-stride) self-arity self-fn
@@ -1653,81 +1658,80 @@
       (checkin-stack! st-or-nil))
     res))
 
+(defn- run-fc-0-pooled [fc st caps]
+  (run-fc-exec fc (. st vals) (. st ivals) (. st frames) st 0 nil caps))
+
 (defn- run-fc-0 [fc caps]
   (let [stride (. fc frame-stride)
         nv     (. fc nvals)]
     (if (<= stride 64)
-      (let [st     (checkout-stack!)
-            vals   (if (= nv 0) empty-objs (st-vals st))
-            ivals  (st-ivals st)
-            frames (st-frames st)]
-        (run-fc-exec fc vals ivals frames st 0 nil caps))
-      (let [vals   (if (= nv 0) empty-objs (object-array nv))
+      (run-fc-0-pooled fc (checkout-stack!) caps)
+      (let [vals   (object-array nv)
             ivals  (long-array (. fc nivals))
             frames (long-array 192)]
         (run-fc-exec fc vals ivals frames nil 0 nil caps)))))
+
+(defn- run-fc-1i-pooled [fc st ^long x0 caps self-fn]
+  (let [ivals (. st ivals)]
+    (aset ivals 0 x0)
+    (run-fc-exec fc (. st vals) ivals (. st frames) st 1 self-fn caps)))
 
 (defn- run-fc-1i [fc ^long x0 caps self-fn]
   (let [stride (. fc frame-stride)
         nv     (. fc nvals)]
     (if (<= stride 64)
-      (let [st     (checkout-stack!)
-            vals   (if (and (= nv 0) (not (. fc has-self-call?))) empty-objs (st-vals st))
-            ivals  (st-ivals st)
-            frames (st-frames st)]
-        (aset ivals 0 x0)
-        (run-fc-exec fc vals ivals frames st 1 self-fn caps))
-      (let [vals   (if (and (= nv 0) (not (. fc has-self-call?))) empty-objs (object-array nv))
+      (run-fc-1i-pooled fc (checkout-stack!) x0 caps self-fn)
+      (let [vals   (object-array nv)
             ivals  (long-array (. fc nivals))
             frames (long-array 192)]
         (aset ivals 0 x0)
         (run-fc-exec fc vals ivals frames nil 1 self-fn caps)))))
 
+(defn- run-fc-1v-pooled [fc st x0 caps]
+  (let [vals (. st vals)]
+    (aset vals 0 x0)
+    (run-fc-exec fc vals (. st ivals) (. st frames) st 0 nil caps)))
+
 (defn- run-fc-1v [fc x0 caps]
   (let [stride (. fc frame-stride)
         nv     (. fc nvals)]
     (if (<= stride 64)
-      (let [st     (checkout-stack!)
-            vals   (st-vals st)
-            ivals  (st-ivals st)
-            frames (st-frames st)]
-        (aset vals 0 x0)
-        (run-fc-exec fc vals ivals frames st 0 nil caps))
+      (run-fc-1v-pooled fc (checkout-stack!) x0 caps)
       (let [vals   (object-array nv)
             ivals  (long-array (. fc nivals))
             frames (long-array 192)]
         (aset vals 0 x0)
         (run-fc-exec fc vals ivals frames nil 0 nil caps)))))
 
+(defn- run-fc-2ii-pooled [fc st ^long x0 ^long x1 caps self-fn]
+  (let [ivals (. st ivals)]
+    (aset ivals 0 x0)
+    (aset ivals 1 x1)
+    (run-fc-exec fc (. st vals) ivals (. st frames) st 2 self-fn caps)))
+
 (defn- run-fc-2ii [fc ^long x0 ^long x1 caps self-fn]
   (let [stride (. fc frame-stride)
         nv     (. fc nvals)]
     (if (<= stride 64)
-      (let [st     (checkout-stack!)
-            vals   (if (and (= nv 0) (not (. fc has-self-call?))) empty-objs (st-vals st))
-            ivals  (st-ivals st)
-            frames (st-frames st)]
-        (aset ivals 0 x0)
-        (aset ivals 1 x1)
-        (run-fc-exec fc vals ivals frames st 2 self-fn caps))
-      (let [vals   (if (and (= nv 0) (not (. fc has-self-call?))) empty-objs (object-array nv))
+      (run-fc-2ii-pooled fc (checkout-stack!) x0 x1 caps self-fn)
+      (let [vals   (object-array nv)
             ivals  (long-array (. fc nivals))
             frames (long-array 192)]
         (aset ivals 0 x0)
         (aset ivals 1 x1)
         (run-fc-exec fc vals ivals frames nil 2 self-fn caps)))))
 
+(defn- run-fc-2vv-pooled [fc st x0 x1 caps]
+  (let [vals (. st vals)]
+    (aset vals 0 x0)
+    (aset vals 1 x1)
+    (run-fc-exec fc vals (. st ivals) (. st frames) st 0 nil caps)))
+
 (defn- run-fc-2vv [fc x0 x1 caps]
   (let [stride (. fc frame-stride)
         nv     (. fc nvals)]
     (if (<= stride 64)
-      (let [st     (checkout-stack!)
-            vals   (st-vals st)
-            ivals  (st-ivals st)
-            frames (st-frames st)]
-        (aset vals 0 x0)
-        (aset vals 1 x1)
-        (run-fc-exec fc vals ivals frames st 0 nil caps))
+      (run-fc-2vv-pooled fc (checkout-stack!) x0 x1 caps)
       (let [vals   (object-array nv)
             ivals  (long-array (. fc nivals))
             frames (long-array 192)]
@@ -1735,19 +1739,19 @@
         (aset vals 1 x1)
         (run-fc-exec fc vals ivals frames nil 0 nil caps)))))
 
+(defn- run-fc-3iii-pooled [fc st ^long x0 ^long x1 ^long x2 caps]
+  (let [ivals (. st ivals)]
+    (aset ivals 0 x0)
+    (aset ivals 1 x1)
+    (aset ivals 2 x2)
+    (run-fc-exec fc (. st vals) ivals (. st frames) st 0 nil caps)))
+
 (defn- run-fc-3iii [fc ^long x0 ^long x1 ^long x2 caps]
   (let [stride (. fc frame-stride)
         nv     (. fc nvals)]
     (if (<= stride 64)
-      (let [st     (checkout-stack!)
-            vals   (if (= nv 0) empty-objs (st-vals st))
-            ivals  (st-ivals st)
-            frames (st-frames st)]
-        (aset ivals 0 x0)
-        (aset ivals 1 x1)
-        (aset ivals 2 x2)
-        (run-fc-exec fc vals ivals frames st 0 nil caps))
-      (let [vals   (if (= nv 0) empty-objs (object-array nv))
+      (run-fc-3iii-pooled fc (checkout-stack!) x0 x1 x2 caps)
+      (let [vals   (object-array nv)
             ivals  (long-array (. fc nivals))
             frames (long-array 192)]
         (aset ivals 0 x0)
@@ -1755,18 +1759,18 @@
         (aset ivals 2 x2)
         (run-fc-exec fc vals ivals frames nil 0 nil caps)))))
 
+(defn- run-fc-3vvv-pooled [fc st x0 x1 x2 caps]
+  (let [vals (. st vals)]
+    (aset vals 0 x0)
+    (aset vals 1 x1)
+    (aset vals 2 x2)
+    (run-fc-exec fc vals (. st ivals) (. st frames) st 0 nil caps)))
+
 (defn- run-fc-3vvv [fc x0 x1 x2 caps]
   (let [stride (. fc frame-stride)
         nv     (. fc nvals)]
     (if (<= stride 64)
-      (let [st     (checkout-stack!)
-            vals   (st-vals st)
-            ivals  (st-ivals st)
-            frames (st-frames st)]
-        (aset vals 0 x0)
-        (aset vals 1 x1)
-        (aset vals 2 x2)
-        (run-fc-exec fc vals ivals frames st 0 nil caps))
+      (run-fc-3vvv-pooled fc (checkout-stack!) x0 x1 x2 caps)
       (let [vals   (object-array nv)
             ivals  (long-array (. fc nivals))
             frames (long-array 192)]
@@ -1799,8 +1803,9 @@
   (eval-closed f args []))
 
 (defn- arity-error [f n expected qualifier]
-  (throw (str "wrong number of args (" n ") passed to " (ir/fn-name f)
-              " — expected " qualifier expected)))
+  (throw (ex-info (str "wrong number of args (" n ") passed to " (ir/fn-name f)
+                       " — expected " qualifier expected)
+                  {:fn :ir.direct/arity-error :type (type n) :value n})))
 
 (defn arity-checked
   "Wrap an IR fn as a host callable that enforces its declared arity and

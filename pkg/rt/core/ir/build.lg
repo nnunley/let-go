@@ -1539,6 +1539,16 @@
       (= n "objects")                     [:array :object]
       :else                              nil)))
 
+(defn parse-hinted-sym
+  "Given a bare symbol, `(with-meta sym {:tag ...})` form, or symbol with :tag metadata,
+   return `[bare-sym lat-type]`, where `lat-type` is the lattice type from `tag->arg-type`
+   or nil if untyped."
+  [x]
+  (cond
+    (hinted-arg? x) [(hinted-sym x) (tag->arg-type (hinted-tag x))]
+    (symbol? x)     [x (tag->arg-type (:tag (meta x)))]
+    :else           [x nil]))
+
 (defn- expand-fn-args [args-vec body-forms]
   "Detect & rest and destructuring patterns in args-vec.
    Returns nil if nothing to expand, or

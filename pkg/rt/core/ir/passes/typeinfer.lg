@@ -49,6 +49,22 @@
 ;; dispatch. nil (the default) disables the classification (zero overhead).
 (def ^:dynamic *deftype-ctor-types* nil)
 
+;; Map {[deftype-name-symbol field-name-string] -> lattice-type} for hinted
+;; deftype fields, bound alongside *deftype-ctor-types* so (. obj field)
+;; propagates the declared field type when obj is [:dtype T].
+(def ^:dynamic *deftype-field-types* nil)
+
+(defn- dot-field-type [inst f state]
+  (when *deftype-field-types*
+    (let [refs (ir/refs inst f)]
+      (when (seq refs)
+        (let [obj-t (state-type state (first refs))]
+          (cond
+            (= obj-t :bottom) :bottom
+            (and (vector? obj-t) (= :dtype (first obj-t)))
+            (get *deftype-field-types* [(second obj-t) (name (ir/aux inst f))])
+            :else nil))))))
+
 (defn- call-dtype
   "If a :call inst's callee is a :load-var of a registered deftype
    constructor, return [:dtype T]; otherwise nil."
@@ -381,8 +397,10 @@
                                   (call-dtype inst f)
                                   (call-core-type inst f state)
                                   :unknown)
+      (= op :dot)             (or (dot-field-type inst f state)
+                                  :unknown)
       ;; Facetless ops (:set-var, :tail-call, :recur-fn, :pop, closures, :try,
-      ;; :dot, :def) — no type information tracked.
+      ;; :def) — no type information tracked.
       :else :unknown)))
 
 ;; --- fixpoint driver -------------------------------------------------

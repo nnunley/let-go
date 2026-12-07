@@ -465,6 +465,39 @@
     {}
     deftypes))
 
+(defn- deftype-registries [deftypes]
+  (let [ctor-types (into {} (map (fn [dt] [(str "->" (:name dt)) (:name dt)]) deftypes))
+        pairs      (mapcat (fn [dt] (map (fn [fld] [(str fld) (:name dt)]) (:fields dt))) deftypes)
+        counts     (reduce (fn [m p] (assoc m (first p) (inc (get m (first p) 0)))) {} pairs)
+        field-owners (reduce (fn [m p]
+                               (if (= 1 (get counts (first p)))
+                                 (assoc m (first p) (second p))
+                                 m))
+                             {} pairs)
+        ctors      (into {} (map (fn [dt] [(str "->" (:name dt)) (lower-go/go-export-name (:name dt))]) deftypes))
+        field-types (reduce (fn [m dt]
+                              (let [tname  (:name dt)
+                                    flds   (:fields dt)
+                                    ftypes (:field-types dt)]
+                                (if ftypes
+                                  (loop [i 0 m m]
+                                    (if (< i (count flds))
+                                      (let [ft (nth ftypes i nil)]
+                                        (recur (inc i)
+                                               (if ft (assoc m [tname (str (nth flds i))] ft) m)))
+                                      m))
+                                  m)))
+                            {} deftypes)
+        ctor-field-types (into {} (keep (fn [dt]
+                                          (when (some some? (:field-types dt))
+                                            [(str "->" (:name dt)) (:field-types dt)]))
+                                        deftypes))]
+    {:ctor-types       ctor-types
+     :field-owners     field-owners
+     :ctors            ctors
+     :field-types      field-types
+     :ctor-field-types ctor-field-types}))
+
 (defn lower-deftype-methods
   "Lower the protocol-method impls of a :deftype capture to native Go receiver
    methods. For each (mname [this & args] body...): bare field refs become
@@ -779,7 +812,12 @@
 
     ;; Capture deftype as a declaration form
     (= 'deftype (first form))
-    {:decl-kind :deftype :name (nth form 1) :fields (nth form 2) :impls (vec (drop 3 form))}
+    (let [parsed (mapv ir.build/parse-hinted-sym (nth form 2))]
+      {:decl-kind   :deftype
+       :name        (unwrap-name (nth form 1))
+       :fields      (mapv first parsed)
+       :field-types (mapv second parsed)
+       :impls       (vec (drop 3 form))})
 
     ;; Capture defmulti as a declaration form. Mirror the defmulti macro's
     ;; argument parse (name docstring? attr-map? dispatch-fn & options) so the
@@ -1660,7 +1698,8 @@
         ;; lower (->T …) to the native _T(…) constructor, and devirtualize
         ;; protocol-method calls on a known-concrete receiver to recv.M().
         protocol-method-set (into #{} (mapcat (fn [p] (map (fn [m] (str (first m))) (:methods p))) protocols))
-        ctor-types  (into {} (map (fn [dt] [(str "->" (:name dt)) (:name dt)]) deftypes))
+        dt-reg      (deftype-registries deftypes)
+        ctor-types  (:ctor-types dt-reg)
         ;; Declared return types for this namespace's own defns, so a call to a
         ;; hinted sibling (self-recursion included) types from the declaration
         ;; instead of collapsing to :unknown (#599).
@@ -1671,13 +1710,10 @@
                                        (when-let [t (ir.build/declared-return-type form)]
                                          [(str (unwrap-name (nth form 1))) t])))
                                    defn-forms0))
-        ;; field-name-string -> deftype-name, for fields UNIQUE to one deftype:
-        ;; lets infer-arg-types constrain a param used as (. obj field) to
-        ;; [:dtype T] so struct-receiver params type natively (§B).
-        field-owners (let [pairs  (mapcat (fn [dt] (map (fn [fld] [(str fld) (:name dt)]) (:fields dt))) deftypes)
-                           counts (reduce (fn [m p] (assoc m (first p) (inc (get m (first p) 0)))) {} pairs)]
-                       (reduce (fn [m p] (if (= 1 (get counts (first p))) (assoc m (first p) (second p)) m)) {} pairs))
-        ctors       (into {} (map (fn [dt] [(str "->" (:name dt)) (lower-go/go-export-name (:name dt))]) deftypes))
+        field-owners (:field-owners dt-reg)
+        ctors        (:ctors dt-reg)
+        field-types  (:field-types dt-reg)
+        ctor-field-types (:ctor-field-types dt-reg)
         vm-import   {:path "github.com/nooga/let-go/pkg/vm" :alias "vm"}
         rt-import   {:path "github.com/nooga/let-go/pkg/rt" :alias "rt"}
         _cache-rst  (reset! *deftype-method-ir-cache* {})]
@@ -1688,9 +1724,11 @@
                                                    {})
               ir.passes.typeinfer/*typeinfer-max-drains* nil
               ir.passes.typeinfer/*deftype-ctor-types* (when (seq ctor-types) ctor-types)
+              ir.passes.typeinfer/*deftype-field-types* (when (seq field-types) field-types)
               ir.passes.typeinfer/*declared-return-types* (when (seq ret-types) ret-types)
               ir.passes.infer-arg-types/*deftype-field-owners* (when (seq field-owners) field-owners)
               lower-go/*deftype-ctors* (when (seq ctors) ctors)
+              lower-go/*deftype-ctor-field-types* (when (seq ctor-field-types) ctor-field-types)
               lower-go/*protocol-methods* (when (seq protocol-method-set) protocol-method-set)
               ;; Resolve non-injective PascalCase export collisions deterministically;
               ;; the identical pure map is bound in collect-ns-exports (registry side).
@@ -1989,21 +2027,22 @@
         protocols   (filterv (fn [c] (= :defprotocol (:decl-kind c))) captures)
         deftypes    (filterv (fn [c] (= :deftype (:decl-kind c))) captures)
         protocol-method-set (into #{} (mapcat (fn [p] (map (fn [m] (str (first m))) (:methods p))) protocols))
-        ctors       (into {} (map (fn [dt] [(str "->" (:name dt)) (lower-go/go-export-name (:name dt))]) deftypes))
-        ;; Mirror lower-ns-to-go's field-owners: bind it here too so infer-arg-types
-        ;; types a (. obj field) receiver param [:dtype T] during phase-0 exactly as
-        ;; it will during phase-1 emission. Without it, the cross-package :needs-error?
-        ;; recorded here can disagree with the emitted signature (§B / #615 invariant).
-        field-owners (let [pairs  (mapcat (fn [dt] (map (fn [fld] [(str fld) (:name dt)]) (:fields dt))) deftypes)
-                           counts (reduce (fn [m p] (assoc m (first p) (inc (get m (first p) 0)))) {} pairs)]
-                       (reduce (fn [m p] (if (= 1 (get counts (first p))) (assoc m (first p) (second p)) m)) {} pairs))]
+        dt-reg       (deftype-registries deftypes)
+        ctor-types   (:ctor-types dt-reg)
+        ctors        (:ctors dt-reg)
+        field-owners (:field-owners dt-reg)
+        field-types  (:field-types dt-reg)
+        ctor-field-types (:ctor-field-types dt-reg)]
     (binding [*ns* (the-ns ns-sym)
               ir.passes.typeinfer/*typeinfer-max-drains* nil
+              ir.passes.typeinfer/*deftype-ctor-types* (when (seq ctor-types) ctor-types)
+              ir.passes.typeinfer/*deftype-field-types* (when (seq field-types) field-types)
               ;; Same pure map bound in lower-ns-to-go so the registry's :go-name and
               ;; the emitted decl agree on a collision-resolved export name.
               lower-go/*export-name-overrides* (lower-go/build-export-name-map forms)
               lower-go/*private-name-overrides* (lower-go/build-private-name-map forms)
               lower-go/*deftype-ctors* (when (seq ctors) ctors)
+              lower-go/*deftype-ctor-field-types* (when (seq ctor-field-types) ctor-field-types)
               lower-go/*protocol-methods* (when (seq protocol-method-set) protocol-method-set)
               ir.passes.infer-arg-types/*deftype-field-owners* (when (seq field-owners) field-owners)
               lower-go/*protocol-method-sigs* (let [s (protocol-method-sigs deftypes)]
