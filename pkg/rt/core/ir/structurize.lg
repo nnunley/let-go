@@ -202,6 +202,16 @@
     (let [a (ir/aux nid f)]
       (when (keyword? a) a))))
 
+(defn- sz-const-int [f nid]
+  ;; the non-negative integer literal when nid is a :const int inst, else nil
+  (when (= :const (ir/op nid f))
+    (let [a (ir/aux nid f)]
+      (when (and (int? a) (>= a 0)) a))))
+
+(defn- sz-int-type? [f nid]
+  (let [t (ir/type-of nid f)]
+    (or (= t :int) (= t [:const :int 0]))))
+
 (defn- sz-blockarg-loc [f nid]
   ;; [block slot] when nid is a :block-arg (slot = its index in block-params)
   (when (= :block-arg (ir/op nid f))
@@ -264,56 +274,135 @@
                       (and ak (not bk)) [(sz-canonical-disc f b) ak]
                       :else nil)))))))))))
 
-(defn- test-block-pure-eq-only? [f tb]
-  ;; Check that a test block contains ONLY const and :eq instructions, no side effects.
-  ;; A block is safe for absorption iff:
-  ;; 1. It has zero block params
-  ;; 2. All instructions are :const (loading literals)
-  ;; 3. The only non-const instruction is a single :eq comparison
-  ;; 4. The terminator is :branch-if referencing that :eq
-  ;; If any other instructions exist (function calls, side effects, etc.), reject.
-  (when (empty? (ir/block-params tb f))
-    (let [insts (ir/block-insts tb f)
-          term (ir/block-term tb f)
-          eq-insts (filter (fn [i] (= :eq (ir/op i f))) insts)
-          other-insts (filter (fn [i]
-                                (let [op (ir/op i f)]
-                                  (and (not= :eq op) (not= :const op))))
-                              insts)]
-      ;; Reject if there are non-const/eq instructions (side effects)
-      ;; or if there are zero or multiple :eq instructions
-      (and (empty? other-insts)
-           (= 1 (count eq-insts))
-           (= :branch-if (ir/op term f))))))
+(defn- sz-eq-int [f bid]
+  ;; [disc n] when block bid ends in `branch-if (= X Y)` with one const int
+  ;; and the other operand (and its canonical root) typed :int, so Go
+  ;; `switch disc { case n: ... }` matches `=` semantics without a type-switch.
+  (let [term (ir/block-term bid f)]
+    (when (and term (= :branch-if (ir/op term f)))
+      (let [tr (ir/refs term f)]
+        (when (= 1 (count tr))
+          (let [c (nth tr 0)]
+            (when (= :eq (ir/op c f))
+              (let [er (ir/refs c f)]
+                (when (= 2 (count er))
+                  (let [a  (nth er 0) b  (nth er 1)
+                        ai (sz-const-int f a) bi (sz-const-int f b)]
+                    (cond
+                      (and (some? bi) (nil? ai) (sz-int-type? f a))
+                      (let [r (sz-canonical-disc f a)]
+                        (when (sz-int-type? f r) [r bi]))
+                      (and (some? ai) (nil? bi) (sz-int-type? f b))
+                      (let [r (sz-canonical-disc f b)]
+                        (when (sz-int-type? f r) [r ai]))
+                      :else nil)))))))))))
 
-(defn- kw-chain-zero-params-shape? [f chain]
-  ;; Maximally conservative gate: chain is absorbable ONLY IF every absorbed
-  ;; test block has ZERO block params and contains ONLY const+eq instructions.
-  ;; No other checks, no uses-analysis — when in doubt, reject (nested :if fallback is always sound).
-  (every? (fn [tb]
-            (test-block-pure-eq-only? f tb))
-          (:test-blocks chain)))
+(defn- test-block-pure-eq? [f tb]
+  ;; Check that an absorbed test block contains ONLY :const, :block-arg, :invalid,
+  ;; and a single :eq instruction, ending in :branch-if.
+  (let [insts (ir/block-insts tb f)
+        term  (ir/block-term tb f)
+        eq-insts (filter (fn [i] (= :eq (ir/op i f))) insts)
+        other-insts (filter (fn [i]
+                              (let [op (ir/op i f)]
+                                (and (not= :eq op)
+                                     (not= :const op)
+                                     (not= :block-arg op)
+                                     (not= :invalid op))))
+                            insts)]
+    (and (empty? other-insts)
+         (= 1 (count eq-insts))
+         term
+         (= :branch-if (ir/op term f)))))
 
-(defn- collect-kw-chain [f b0]
-  ;; Walk the else-spine from test block b0. Returns
-  ;;   {:disc root :arms [[kw tt then-block] …]
+(defn- chain-absorbable-subst [f b0 chain]
+  ;; Verify that all absorbed test blocks have pure const/block-arg/eq shape
+  ;; and that every forwarded block-arg param can be substituted cleanly by
+  ;; its root incoming arg without leaving any reference escaping to a
+  ;; non-absorbed block. Returns {tb-param-nid -> root-arg-nid} or nil.
+  (let [tbs (:test-blocks chain)]
+    (when (every? (fn [tb] (test-block-pure-eq? f tb)) tbs)
+      (let [subst (loop [prev b0 rem tbs sub {}]
+                    (if (empty? rem)
+                      sub
+                      (let [tb     (first rem)
+                            term   (ir/block-term prev f)
+                            et     (ir/cond-target-false (ir/aux term f))
+                            params (ir/block-params tb f)
+                            args   (ir/branch-target-args et)]
+                        (if (not= (count params) (count args))
+                          nil
+                          (let [sub' (loop [i 0 m sub]
+                                       (if (>= i (count params))
+                                         m
+                                         (let [p (nth params i)
+                                               a (nth args i)]
+                                           (if (= :invalid (ir/op p f))
+                                             (recur (inc i) m)
+                                             (recur (inc i) (assoc m p (get m a a)))))))]
+                            (recur tb (rest rem) sub'))))))]
+        (when subst
+          (let [tb-set    (set tbs)
+                tb-params (reduce (fn [s tb] (into s (ir/block-params tb f))) #{} tbs)
+                tb-local-insts (reduce (fn [s tb]
+                                         (reduce (fn [s2 inst]
+                                                   (let [op (ir/op inst f)]
+                                                     (if (or (= :block-arg op) (= :invalid op))
+                                                       s2
+                                                       (conj s2 inst))))
+                                                 s
+                                                 (ir/block-insts tb f)))
+                                       #{}
+                                       tbs)
+                tb-defs   (into tb-params tb-local-insts)]
+            (when (or (empty? tb-defs)
+                      (and
+                        ;; No non-absorbed block references any param or local inst defined in tb.
+                        (not-any?
+                          (fn [b2]
+                            (and (not (contains? tb-set b2))
+                                 (or (some (fn [nid]
+                                             (some (fn [r] (contains? tb-defs r))
+                                                   (ir/refs nid f)))
+                                           (ir/block-insts b2 f))
+                                     (when-let [t2 (ir/block-term b2 f)]
+                                       (or (some (fn [r] (contains? tb-defs r))
+                                                 (ir/refs t2 f))
+                                           (some (fn [bt]
+                                                   (some (fn [a] (contains? tb-defs a))
+                                                         (ir/branch-target-args bt)))
+                                                 (sz-term-targets f t2)))))))
+                          (ir/blocks f))
+                        ;; Outgoing switch arm/default edges may only carry substituted params
+                        ;; (or defs from outside tb), never :const/:eq insts local to tb.
+                        (not-any? (fn [arm]
+                                    (some (fn [a] (contains? tb-local-insts a))
+                                          (ir/branch-target-args (nth arm 1))))
+                                  (:arms chain))
+                        (not-any? (fn [a] (contains? tb-local-insts a))
+                                  (ir/branch-target-args (:last-et chain)))))
+              subst)))))))
+
+(defn- collect-eq-chain [f b0 matcher kind]
+  ;; Walk the else-spine from test block b0 using `matcher`. Returns
+  ;;   {:kind kind :disc root :arms [[val tt then-block] …]
   ;;    :last-et et :default-block e :test-blocks [b1 b2 …]}
   ;; when >= 3 arms share one canonical discriminant `root` with distinct const
-  ;; keywords; else nil. `:test-blocks` excludes b0 (the switch owner) and the
+  ;; values; else nil. `:test-blocks` excludes b0 (the switch owner) and the
   ;; default block — exactly the blocks absorbed (folded away) by the switch.
-  (when-let [t0 (sz-eq-kw f b0)]
+  (when-let [t0 (matcher f b0)]
     (let [root (nth t0 0)]
       (loop [b b0 arms [] seen #{} tests []]
-        (let [tk (sz-eq-kw f b)]
+        (let [tk (matcher f b)]
           (if (and tk (= (nth tk 0) root) (not (contains? seen (nth tk 1))))
-            (let [kw   (nth tk 1)
-                  ct   (ir/aux (ir/block-term b f) f)
-                  tt   (ir/cond-target-true ct)
-                  et   (ir/cond-target-false ct)
-                  e    (ir/branch-target-target et)
-                  arms' (conj arms [kw tt (ir/branch-target-target tt)])
-                  seen' (conj seen kw)
-                  ek   (sz-eq-kw f e)
+            (let [v     (nth tk 1)
+                  ct    (ir/aux (ir/block-term b f) f)
+                  tt    (ir/cond-target-true ct)
+                  et    (ir/cond-target-false ct)
+                  e     (ir/branch-target-target et)
+                  arms' (conj arms [v tt (ir/branch-target-target tt)])
+                  seen' (conj seen v)
+                  ek    (matcher f e)
                   preds (ir/block-preds e f)]
               ;; Absorbing e is sound only when the current false edge owns it.
               ;; A shared predecessor can enter e without executing the switch
@@ -322,13 +411,19 @@
                        (= 1 (count preds)) (= b (first preds)))
                 (recur e arms' seen' (conj tests e))
                 (when (>= (count arms') 3)
-                  {:disc root :arms arms' :last-et et
+                  {:kind kind :disc root :arms arms' :last-et et
                    :default-block e :test-blocks tests})))
             (when (>= (count arms) 3)
-              (let [ct   (ir/aux (ir/block-term b f) f)
-                    et   (ir/cond-target-false ct)]
-                {:disc root :arms arms :last-et et
+              (let [ct (ir/aux (ir/block-term b f) f)
+                    et (ir/cond-target-false ct)]
+                {:kind kind :disc root :arms arms :last-et et
                  :default-block (ir/branch-target-target et) :test-blocks tests}))))))))
+
+(defn- collect-kw-chain [f b0]
+  (collect-eq-chain f b0 sz-eq-kw :switch))
+
+(defn- collect-int-chain [f b0]
+  (collect-eq-chain f b0 sz-eq-int :int-switch))
 
 ;; --- the structuring walk --------------------------------------------
 
@@ -364,7 +459,7 @@
         [:seq b edge (edge->node f ctx edge stop)])
 
       (= op :branch-if)
-      (let [chain (collect-kw-chain f b)
+      (let [chain (or (collect-kw-chain f b) (collect-int-chain f b))
             ;; Reject the fold if any absorbed test block participates in loop
             ;; structure (header / continue / break) — those must keep their
             ;; own control node.
@@ -375,10 +470,8 @@
                                              (break-target? ctx tb)))
                                        (:test-blocks chain)))
                     chain)
-            ;; Reject if absorbed blocks have non-zero params or non-const+eq shape.
-            ;; Conservative gate: when in doubt, reject and fall back to nested :if.
-            chain (when (and chain (kw-chain-zero-params-shape? f chain))
-                    chain)
+            chain-subst (when chain (chain-absorbable-subst f b chain))
+            chain (when chain-subst chain)
             ct (ir/aux term f)
             tt (ir/cond-target-true ct)
             et (ir/cond-target-false ct)
@@ -394,12 +487,14 @@
                    (structure f ctx jn stop)
                    nil)]
         (if chain
-          ;; keyword-dispatch chain → one n-way [:switch] node
+          ;; dispatch chain → one n-way [:switch] or [:int-switch] node
           (let [arm-nodes (mapv (fn [arm]
                                   [(nth arm 0) (nth arm 1)
                                    (edge->node f ctx (nth arm 1) arm-stop)])
                                 (:arms chain))
                 default-node (edge->node f ctx (:last-et chain) arm-stop)]
+            (swap! (:absorbed-arg-subst ctx) merge chain-subst)
+            (swap! (:switch-discs ctx) conj (:disc chain))
             ;; Collect instructions from root block b (also part of the switch)
             (when-let [term (ir/block-term b f)]
               (swap! (:absorbed-insts ctx) conj term)
@@ -411,10 +506,11 @@
             ;; Collect instructions from absorbed test blocks
             (doseq [tb (:test-blocks chain)]
               (swap! (:absorbed-blocks ctx) conj tb)
-              ;; Only mark const and :eq instructions as absorbed, not arbitrary instructions
+              (doseq [p (ir/block-params tb f)]
+                (swap! (:absorbed-insts ctx) conj p))
               (doseq [inst (ir/block-insts tb f)]
                 (let [op (ir/op inst f)]
-                  (when (or (= :const op) (= :eq op))
+                  (when (or (= :const op) (= :eq op) (= :block-arg op))
                     (swap! (:absorbed-insts ctx) conj inst))))
               (when-let [term (ir/block-term tb f)]
                 (swap! (:absorbed-insts ctx) conj term)
@@ -423,7 +519,7 @@
                   (let [tr (ir/refs term f)]
                     (when (= 1 (count tr))
                       (swap! (:absorbed-insts ctx) conj (nth tr 0)))))))
-            [:switch b (:disc chain) arm-nodes (:last-et chain) default-node cont])
+            [(:kind chain) b (:disc chain) arm-nodes (:last-et chain) default-node cont])
           ;; ordinary two-way branch
           (let [then-node (edge->node f ctx tt arm-stop)
                 else-node (edge->node f ctx et arm-stop)]
@@ -455,21 +551,27 @@
 
 (defn structurize [f]
   "Build the structured control tree for IR function `f`. Returns
-   {:tree <node> :fallbacks <int> :absorbed-blocks <set>} where :fallbacks is
-   the number of regions that could not be structured (emitted as :goto), and
-   :absorbed-blocks is the set of block IDs absorbed into :switch nodes.
-   Callers should compute liveness with the absorbed-blocks to hide absorbed blocks
-   from reachability analysis."
+   {:tree <node> :fallbacks <int> :absorbed-blocks <set>
+    :absorbed-insts <set> :absorbed-arg-subst <map> :switch-discs <set>}."
   (let [fallbacks (atom 0)
         absorbed-blocks (atom #{})
         absorbed-insts (atom #{})
+        absorbed-arg-subst (atom {})
+        switch-discs (atom #{})
         ctx {:ipdom    (post-idoms f)
              :headers  (header->latches f)
              :loops    []
              :fallbacks fallbacks
              :absorbed-blocks absorbed-blocks
-             :absorbed-insts absorbed-insts}
+             :absorbed-insts absorbed-insts
+             :absorbed-arg-subst absorbed-arg-subst
+             :switch-discs switch-discs}
         tree (structure f ctx (ir/fn-entry f) :none)
         absorbed (deref absorbed-blocks)
         absorbed-insts-set (deref absorbed-insts)]
-    {:tree tree :fallbacks (deref fallbacks) :absorbed-blocks absorbed :absorbed-insts absorbed-insts-set}))
+    {:tree tree
+     :fallbacks (deref fallbacks)
+     :absorbed-blocks absorbed
+     :absorbed-insts absorbed-insts-set
+     :absorbed-arg-subst (deref absorbed-arg-subst)
+     :switch-discs (deref switch-discs)}))

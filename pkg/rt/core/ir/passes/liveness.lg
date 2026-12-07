@@ -193,6 +193,10 @@
         (when (and (contains? #{:call :try} (ir/op nid f))
                    (not (contains? absorbed-insts nid)))
           (doseq [r (ir/refs nid f)] (seed r)))))
+    ;; Switch discriminants remain read by lowered :switch/:int-switch nodes even
+    ;; after the comparison and branch-if terminators are added to absorbed-insts.
+    (doseq [d (or (:switch-discs f) #{})]
+      (seed d))
     ;; Fixpoint: close over refs and block-arg edges
     (loop []
       (let [before (count @reached)]

@@ -1709,18 +1709,24 @@
 (defn- compute-inline-args [f]
   ;; Set of arg-nids to inline, computed once per fn (consulted by local-decls,
   ;; block-inst-stmts and emit-assignments-for-target so all three agree).
-  (reduce
-    (fn [s bid]
-      (let [term (ir/block-term bid f)]
-        (if (nil? term)
+  (let [absorbed     (or (:absorbed-blocks (deref f)) #{})
+        switch-discs (or (:switch-discs (deref f)) #{})]
+    (reduce
+      (fn [s bid]
+        (if (contains? absorbed bid)
           s
-          (let [cond-refs (set (ir/refs term f))]
-            (reduce (fn [s2 bt]
-                      (into s2 (acyclic-inline-args (edge-candidates f bt cond-refs))))
-                    s
-                    (branch-targets-of f term))))))
-    #{}
-    (ir/blocks f)))
+          (let [term (ir/block-term bid f)]
+            (if (nil? term)
+              s
+              (let [cond-refs (into switch-discs (ir/refs term f))]
+                (reduce (fn [s2 bt]
+                          (if (contains? absorbed (ir/branch-target-target bt))
+                            s2
+                            (into s2 (acyclic-inline-args (edge-candidates f bt cond-refs)))))
+                        s
+                        (branch-targets-of f term)))))))
+      #{}
+      (ir/blocks f))))
 
 (defn- inlined-arg? [f nid]
   (contains? (or (:inline-args (deref f)) #{}) nid))
@@ -4071,6 +4077,42 @@
                     (vec (concat inst-stmts sw-stmt cont-stmts))
                     (vec (concat inst-stmts sw-stmt))))))))
 
+        :int-switch
+        (let [[bid disc arms last-et default-node cont-node] args
+              subst (or (:absorbed-arg-subst (deref f)) {})]
+          (when-let [inst-stmts (block-inst-stmts f closed-exprs bid)]
+            (when (= "int64" (go-type-spec (ir/type-of disc f)))
+              (let [g-expr (value-expr f closed-exprs disc)
+                    arm-clauses
+                    (loop [remaining arms out []]
+                      (if (empty? remaining)
+                        out
+                        (let [arm (first remaining)
+                              n (nth arm 0)
+                              tt (nth arm 1)
+                              then-node (nth arm 2)
+                              tt-rewritten (rewrite-branch-target-args tt subst)
+                              ts (lower-tree f closed-exprs then-node)]
+                          (if (nil? ts)
+                            nil
+                            (recur (rest remaining)
+                                   (conj out
+                                         (gogen/case-clause
+                                           [(gogen/int-lit n)]
+                                           (vec (concat (emit-assignments-for-target f closed-exprs tt-rewritten) ts)))))))))
+                    default-ts (lower-tree f closed-exprs default-node)
+                    last-et-rewritten (rewrite-branch-target-args last-et subst)]
+                (when (and g-expr arm-clauses default-ts)
+                  (let [default-stmts
+                        (vec (concat (emit-assignments-for-target f closed-exprs last-et-rewritten)
+                                     default-ts))
+                        default-clause (gogen/case-clause nil default-stmts)
+                        sw-stmt [(gogen/switch-stmt nil g-expr
+                                   (conj arm-clauses default-clause))]
+                        cont-stmts (lower-tree f closed-exprs cont-node)]
+                    (when cont-stmts
+                      (vec (concat inst-stmts sw-stmt cont-stmts)))))))))
+
         :loop
         (let [[h body-node cont-node] args]
           (when-let [body-stmts (lower-tree f closed-exprs body-node)]
@@ -4103,7 +4145,7 @@
   ;; A bytecode fallback must not expose derived state from an abandoned Go
   ;; lowering candidate. Keep caller-owned :live, but remove every body-emitter
   ;; cache and make full-CFG ownership explicit.
-  (swap! f assoc :absorbed-blocks #{} :absorbed-insts #{} :absorbed-arg-subst {})
+  (swap! f assoc :absorbed-blocks #{} :absorbed-insts #{} :absorbed-arg-subst {} :switch-discs #{})
   (swap! f dissoc :param-sources :closure-memo :const-params
          :gensym-renames :coalesce :inline-args))
 
@@ -4114,7 +4156,8 @@
   (swap! f assoc
          :absorbed-blocks (if absorb? (:absorbed-blocks st-result) #{})
          :absorbed-insts (if absorb? (:absorbed-insts st-result) #{})
-         :absorbed-arg-subst (if absorb? (:absorbed-arg-subst st-result) {}))
+         :absorbed-arg-subst (if absorb? (or (:absorbed-arg-subst st-result) {}) {})
+         :switch-discs (if absorb? (or (:switch-discs st-result) #{}) #{}))
   (swap! f assoc :param-sources (compute-param-sources f))
   (swap! f assoc :closure-memo (atom {}))
   (swap! f assoc :const-params (const-param-map f))
