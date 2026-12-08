@@ -3231,9 +3231,43 @@
                (native-prims-intact-expr)
                typed fallback)]))))))
 
+(defn- int-pred-intrinsic-call-stmts [f closed-exprs nid]
+  (let [refs (ir/refs nid f)
+        nn   (load-var-ns+name f (first refs))
+        args (vec (rest refs))]
+    (when (and (not *direct-calls-disabled?*)
+               nn (= "clojure.core" (first nn)) (= "int?" (second nn))
+               (= 1 (count args))
+               (= "vm.Value" (go-type-spec (ir/type-of nid f))))
+      (let [arg-id   (nth args 0)
+            src-spec (go-type-spec (ir/type-of arg-id f))
+            live     (live? f nid)
+            target   (if live (value-ident f nid) (gogen/ident "_"))
+            fast     (cond
+                       (not live) []
+                       (= src-spec "int64") [(gogen/assign "=" target (vm-sel "TRUE"))]
+                       (= src-spec "vm.Value")
+                       (when-let [arg-x (box-as-value f closed-exprs arg-id)]
+                         (let [iface-x (if (= :const (ir/op arg-id f))
+                                         (vm-call "Value" [arg-x])
+                                         arg-x)
+                               ti-name (str "ti" nid)]
+                           (register-typed-call-temp! ti-name "bool")
+                           [(gogen/multi-assign "=" [(gogen/ident "_") (gogen/ident ti-name)]
+                              [(gogen/type-assert iface-x (gogen/type "vm.Int"))])
+                            (gogen/assign "=" target (vm-call "Boolean" [(gogen/ident ti-name)]))]))
+                       (some? src-spec) [(gogen/assign "=" target (vm-sel "FALSE"))]
+                       :else nil)]
+        (when fast
+          (when-let [fallback (trampoline-call-stmts f closed-exprs nid target refs)]
+            [(gogen/if-stmt nil
+               (native-prims-intact-expr)
+               fast fallback)]))))))
+
 (defn- call-assign-stmts [f closed-exprs nid]
   (or
     (array-intrinsic-call-stmts f closed-exprs nid)
+    (int-pred-intrinsic-call-stmts f closed-exprs nid)
     (list-intrinsic-call-stmts f closed-exprs nid)
     (ctor-call-stmts f closed-exprs nid)
     (maybe-refresh-prims-intact (devirtual-call-stmts f closed-exprs nid))
@@ -4121,7 +4155,7 @@
                         (let [nn (load-var-ns+name f (first refs))]
                           (or (and nn
                                    (= "clojure.core" (first nn))
-                                   (contains? #{"aget" "aset" "alength"} (second nn)))
+                                   (contains? #{"aget" "aset" "alength" "int?"} (second nn)))
                               (let [e (direct-callable-entry
                                         (lookup-direct-candidate f (first refs) (dec (count refs))))]
                                 (and e (:native? e)))))))))

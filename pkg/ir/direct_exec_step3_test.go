@@ -30,18 +30,20 @@ func TestDirectExecStep3EdgeCases(t *testing.T) {
 	}
 
 	// 2. alter-var-root on a recursive *ir-direct* fn bypasses the flat self-call
-	// fast path safely when the var's current fn changes.
+	// fast path safely both from outside and from captured orig inside OP_SELF_CALL1_II.
 	v = runLispExpr(t, `
       (require 'ir.passes.pipeline 'ir.direct)
       (binding [*ir-direct* true]
         (eval (quote (defn d-rebind-target [n]
                        (if (<= n 0) 0 (+ 10 (d-rebind-target (- n 1))))))))
-      (let [before (d-rebind-target 3)]
-        (alter-var-root (var d-rebind-target) (fn [orig] (fn [n] (+ n 100))))
-        (let [after (d-rebind-target 3)]
-          [before after]))`)
-	if v.String() != "[30 103]" {
-		t.Fatalf("alter-var-root recursive guard = %v, want [30 103]", v)
+      (let [orig   d-rebind-target
+            before (orig 3)]
+        (alter-var-root (var d-rebind-target) (fn [o] (fn [n] (+ n 100))))
+        (let [after-var  (d-rebind-target 3)
+              after-orig (orig 1)]
+          [before after-var after-orig]))`)
+	if v.String() != "[30 103 110]" {
+		t.Fatalf("alter-var-root recursive guard = %v, want [30 103 110]", v)
 	}
 
 	// 3. Vector count + nth loop exercises OP_COUNT_I and OP_NTH_VI parity.
@@ -57,5 +59,25 @@ func TestDirectExecStep3EdgeCases(t *testing.T) {
       (d-vec-sum [10 20 30 40 5])`)
 	if got, ok := v.(vm.Int); !ok || int64(got) != 105 {
 		t.Fatalf("d-vec-sum = %v (%T), want 105", v, v)
+	}
+
+	// 4. Leaf-DAG boxed float fallback and leaf-loop step-budget exhaustion.
+	v = runLispExpr(t, `
+      (require 'ir.passes.pipeline 'ir.direct)
+      (binding [*ir-direct* true]
+        (eval (quote (defn d-leaf-poly [x y] (+ (* x x) (* 2 (* x y)) (* y y)))))
+        (eval (quote (defn d-leaf-loop [n]
+                       (loop [i 0 acc 0]
+                         (if (< i n) (recur (+ i 1) (+ acc i)) acc))))))
+      (let [fval (d-leaf-poly 1.5 2.5)
+            lval (d-leaf-loop 10)
+            tripped (try
+                      (binding [ir.direct/*max-steps* 5]
+                        (d-leaf-loop 100))
+                      false
+                      (catch ExceptionInfo _ true))]
+        [fval lval tripped])`)
+	if v.String() != "[16 45 true]" && v.String() != "[16.0 45 true]" {
+		t.Fatalf("leaf edge cases = %v, want [16.0 45 true]", v)
 	}
 }

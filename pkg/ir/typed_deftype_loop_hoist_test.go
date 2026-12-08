@@ -170,3 +170,28 @@ func TestLoopHoistsNativePrimsIntact(t *testing.T) {
 		t.Errorf("expected pre-loop init + post-call refresh (>=2), got %d:\n%s", n, sumWithCallFn)
 	}
 }
+
+func TestIntPredIntrinsicLowersInline(t *testing.T) {
+	ensureLoader()
+
+	v := runLispExpr(t, `
+      (ns intpredt)
+      (defn is-i [x] (int? x))
+      (ns user)
+      (ir.passes.pipeline/lower-ns-to-go "intpredt" (quote intpredt)
+        (quote [(defn is-i [x] (int? x))]))`)
+	s, ok := v.(vm.String)
+	if !ok {
+		t.Fatalf("expected rendered Go source string, got %T", v)
+	}
+	src := string(s)
+	if err := typeCheckGoSource(src); err != nil {
+		t.Fatalf("lowered namespace does not type-check: %v\n--- go ---\n%s", err, src)
+	}
+	if !strings.Contains(src, ".(vm.Int)") {
+		t.Errorf("expected inline .(vm.Int) check\n--- go ---\n%s", src)
+	}
+	if strings.Contains(src, "rt.CoreIsInt(") {
+		t.Errorf("unexpected rt.CoreIsInt call\n--- go ---\n%s", src)
+	}
+}
