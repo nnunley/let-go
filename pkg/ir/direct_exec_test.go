@@ -12,10 +12,11 @@ import (
 	"github.com/nooga/let-go/pkg/vm"
 )
 
-// TestDirectExecStep3EdgeCases verifies flat self-call spill beyond pooled stack
-// capacity, dynamic var rebinding via alter-var-root on a recursive direct fn,
-// and unboxed count/nth intrinsics across bytecode and *ir-direct*.
-func TestDirectExecStep3EdgeCases(t *testing.T) {
+// TestDirectExecEdgeCases verifies flat self-call spill beyond pooled stack
+// capacity, alter-var-root rebinding guards on recursive direct fns, unboxed
+// count/nth vector intrinsics, leaf-DAG float fallback & *max-steps* exhaustion,
+// and 3-arg recursive self-calls.
+func TestDirectExecEdgeCases(t *testing.T) {
 	ensureLoader()
 
 	// 1. Deep recursion (> 85 pooled frames) spills cleanly to the Go call stack.
@@ -79,5 +80,20 @@ func TestDirectExecStep3EdgeCases(t *testing.T) {
         [fval lval tripped])`)
 	if v.String() != "[16 45 true]" && v.String() != "[16.0 45 true]" {
 		t.Fatalf("leaf edge cases = %v, want [16.0 45 true]", v)
+	}
+
+	// 5. 3-arg recursive self-call uses OP_SELF_CALL3_II on the flat pooled stack.
+	v = runLispExpr(t, `
+      (require 'ir.passes.pipeline 'ir.direct)
+      (binding [*ir-direct* true]
+        (eval (quote (defn d-tak [x y z]
+                       (if (< y x)
+                         (d-tak (d-tak (- x 1) y z)
+                                (d-tak (- y 1) z x)
+                                (d-tak (- z 1) x y))
+                         z)))))
+      (d-tak 12 6 0)`)
+	if got, ok := v.(vm.Int); !ok || int64(got) != 1 {
+		t.Fatalf("d-tak(12 6 0) = %v (%T), want 1", v, v)
 	}
 }

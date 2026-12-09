@@ -23,7 +23,7 @@
 
 (def ^:dynamic *max-steps*
   "Runaway guard — bounds branch/call steps per invocation."
-  10000000)
+  1000000000)
 
 (def ^:private legacy-value-ops
   "Value ops direct executes natively in run-flat / exec-rare!, complementing
@@ -106,55 +106,56 @@
 (def ^:private OP_LT_I_IMM_JGE 31)
 (def ^:private OP_SUB_I_IMM    32)
 (def ^:private OP_MUL_I_IMM    33)
+(def ^:private OP_SELF_CALL3_II 34)
 
 (def ^:private leaf-int-opcodes
   #{0 1 2 3 4 5 6 7 8 9 10 11 12 18 31 32 33})
 
 ;; Rare opcodes (exec-rare!)
-(def ^:private OP_QUOT_II      34)
-(def ^:private OP_REM_II       35)
-(def ^:private OP_MOD_II       36)
-(def ^:private OP_BIT_AND_II   37)
-(def ^:private OP_BIT_OR_II    38)
-(def ^:private OP_BIT_XOR_II   39)
-(def ^:private OP_BIT_ANDNOT_II 40)
-(def ^:private OP_SHL_II       41)
-(def ^:private OP_SHR_II       42)
-(def ^:private OP_USHR_II      43)
-(def ^:private OP_BIT_NOT_I    44)
-(def ^:private OP_LT_II        45)
-(def ^:private OP_LTE_II       46)
-(def ^:private OP_GT_II        47)
-(def ^:private OP_GTE_II       48)
-(def ^:private OP_EQ_II        49)
-(def ^:private OP_MUL_VV       50)
-(def ^:private OP_LTE_VV       51)
-(def ^:private OP_GT_VV        52)
-(def ^:private OP_GTE_VV       53)
-(def ^:private OP_EQ_VV        54)
-(def ^:private OP_DIV_VV       55)
-(def ^:private OP_QUOT_VV      56)
-(def ^:private OP_REM_VV       57)
-(def ^:private OP_MOD_VV       58)
-(def ^:private OP_BIT_AND_VV   59)
-(def ^:private OP_BIT_OR_VV    60)
-(def ^:private OP_BIT_XOR_VV   61)
-(def ^:private OP_BIT_ANDNOT_VV 62)
-(def ^:private OP_SHL_VV       63)
-(def ^:private OP_SHR_VV       64)
-(def ^:private OP_USHR_VV      65)
-(def ^:private OP_INC_V        66)
-(def ^:private OP_DEC_V        67)
-(def ^:private OP_NOT_V        68)
-(def ^:private OP_BIT_NOT_V    69)
-(def ^:private OP_LOAD_VAR_DYN 70)
-(def ^:private OP_CALL_N       71)
-(def ^:private OP_SET_VAR      72)
-(def ^:private OP_DEF1         73)
-(def ^:private OP_DEF2         74)
-(def ^:private OP_MAKE_CLOSURE 75)
-(def ^:private OP_PUSH_CLOSED  76)
-(def ^:private OP_TRY          77)
+(def ^:private OP_QUOT_II      35)
+(def ^:private OP_REM_II       36)
+(def ^:private OP_MOD_II       37)
+(def ^:private OP_BIT_AND_II   38)
+(def ^:private OP_BIT_OR_II    39)
+(def ^:private OP_BIT_XOR_II   40)
+(def ^:private OP_BIT_ANDNOT_II 41)
+(def ^:private OP_SHL_II       42)
+(def ^:private OP_SHR_II       43)
+(def ^:private OP_USHR_II      44)
+(def ^:private OP_BIT_NOT_I    45)
+(def ^:private OP_LT_II        46)
+(def ^:private OP_LTE_II       47)
+(def ^:private OP_GT_II        48)
+(def ^:private OP_GTE_II       49)
+(def ^:private OP_EQ_II        50)
+(def ^:private OP_MUL_VV       51)
+(def ^:private OP_LTE_VV       52)
+(def ^:private OP_GT_VV        53)
+(def ^:private OP_GTE_VV       54)
+(def ^:private OP_EQ_VV        55)
+(def ^:private OP_DIV_VV       56)
+(def ^:private OP_QUOT_VV      57)
+(def ^:private OP_REM_VV       58)
+(def ^:private OP_MOD_VV       59)
+(def ^:private OP_BIT_AND_VV   60)
+(def ^:private OP_BIT_OR_VV    61)
+(def ^:private OP_BIT_XOR_VV   62)
+(def ^:private OP_BIT_ANDNOT_VV 63)
+(def ^:private OP_SHL_VV       64)
+(def ^:private OP_SHR_VV       65)
+(def ^:private OP_USHR_VV      66)
+(def ^:private OP_INC_V        67)
+(def ^:private OP_DEC_V        68)
+(def ^:private OP_NOT_V        69)
+(def ^:private OP_BIT_NOT_V    70)
+(def ^:private OP_LOAD_VAR_DYN 71)
+(def ^:private OP_CALL_N       72)
+(def ^:private OP_SET_VAR      73)
+(def ^:private OP_DEF1         74)
+(def ^:private OP_DEF2         75)
+(def ^:private OP_MAKE_CLOSURE 76)
+(def ^:private OP_PUSH_CLOSED  77)
+(def ^:private OP_TRY          78)
 
 (defn- pack-inst [^long op ^long a ^long b ^long c]
   (bit-or (bit-and op 255)
@@ -230,22 +231,22 @@
 
 (defn- rare-binop [^long op a b]
   (cond
-    (= op 50) (* a b)
-    (= op 51) (<= a b)
-    (= op 52) (> a b)
-    (= op 53) (>= a b)
-    (= op 54) (= a b)
-    (= op 55) (/ a b)
-    (= op 56) (quot a b)
-    (= op 57) (rem a b)
-    (= op 58) (mod a b)
-    (= op 59) (bit-and a b)
-    (= op 60) (bit-or a b)
-    (= op 61) (bit-xor a b)
-    (= op 62) (bit-and-not a b)
-    (= op 63) (bit-shift-left a b)
-    (= op 64) (bit-shift-right a b)
-    (= op 65) (unsigned-bit-shift-right a b)
+    (= op 51) (* a b)
+    (= op 52) (<= a b)
+    (= op 53) (> a b)
+    (= op 54) (>= a b)
+    (= op 55) (= a b)
+    (= op 56) (/ a b)
+    (= op 57) (quot a b)
+    (= op 58) (rem a b)
+    (= op 59) (mod a b)
+    (= op 60) (bit-and a b)
+    (= op 61) (bit-or a b)
+    (= op 62) (bit-xor a b)
+    (= op 63) (bit-and-not a b)
+    (= op 64) (bit-shift-left a b)
+    (= op 65) (bit-shift-right a b)
+    (= op 66) (unsigned-bit-shift-right a b)
     :else (throw (ex-info (str "ir.direct: illegal rare binary op " op)
                           {:fn :ir.direct/rare-binop :type (type op) :value op}))))
 
@@ -259,28 +260,28 @@
         db (+ base b)
         dc (+ base c)]
     (cond
-      (= op 34) (aset ivals da (long (quot (aget ivals db) (aget ivals dc))))
-      (= op 35) (aset ivals da (long (rem (aget ivals db) (aget ivals dc))))
-      (= op 36) (aset ivals da (long (mod (aget ivals db) (aget ivals dc))))
-      (= op 37) (aset ivals da (bit-and (aget ivals db) (aget ivals dc)))
-      (= op 38) (aset ivals da (bit-or (aget ivals db) (aget ivals dc)))
-      (= op 39) (aset ivals da (bit-xor (aget ivals db) (aget ivals dc)))
-      (= op 40) (aset ivals da (bit-and-not (aget ivals db) (aget ivals dc)))
-      (= op 41) (aset ivals da (bit-shift-left (aget ivals db) (aget ivals dc)))
-      (= op 42) (aset ivals da (bit-shift-right (aget ivals db) (aget ivals dc)))
-      (= op 43) (aset ivals da (unsigned-bit-shift-right (aget ivals db) (aget ivals dc)))
-      (= op 44) (aset ivals da (bit-not (aget ivals db)))
-      (= op 45) (aset vals da (< (aget ivals db) (aget ivals dc)))
-      (= op 46) (aset vals da (<= (aget ivals db) (aget ivals dc)))
-      (= op 47) (aset vals da (> (aget ivals db) (aget ivals dc)))
-      (= op 48) (aset vals da (>= (aget ivals db) (aget ivals dc)))
-      (= op 49) (aset vals da (= (aget ivals db) (aget ivals dc)))
-      (= op 66) (aset vals da (inc (aget vals db)))
-      (= op 67) (aset vals da (dec (aget vals db)))
-      (= op 68) (aset vals da (not (aget vals db)))
-      (= op 69) (aset vals da (bit-not (aget vals db)))
-      (= op 70) (aset vals da (deref (resolve (aget consts b))))
-      (= op 71)
+      (= op 35) (aset ivals da (long (quot (aget ivals db) (aget ivals dc))))
+      (= op 36) (aset ivals da (long (rem (aget ivals db) (aget ivals dc))))
+      (= op 37) (aset ivals da (long (mod (aget ivals db) (aget ivals dc))))
+      (= op 38) (aset ivals da (bit-and (aget ivals db) (aget ivals dc)))
+      (= op 39) (aset ivals da (bit-or (aget ivals db) (aget ivals dc)))
+      (= op 40) (aset ivals da (bit-xor (aget ivals db) (aget ivals dc)))
+      (= op 41) (aset ivals da (bit-and-not (aget ivals db) (aget ivals dc)))
+      (= op 42) (aset ivals da (bit-shift-left (aget ivals db) (aget ivals dc)))
+      (= op 43) (aset ivals da (bit-shift-right (aget ivals db) (aget ivals dc)))
+      (= op 44) (aset ivals da (unsigned-bit-shift-right (aget ivals db) (aget ivals dc)))
+      (= op 45) (aset ivals da (bit-not (aget ivals db)))
+      (= op 46) (aset vals da (< (aget ivals db) (aget ivals dc)))
+      (= op 47) (aset vals da (<= (aget ivals db) (aget ivals dc)))
+      (= op 48) (aset vals da (> (aget ivals db) (aget ivals dc)))
+      (= op 49) (aset vals da (>= (aget ivals db) (aget ivals dc)))
+      (= op 50) (aset vals da (= (aget ivals db) (aget ivals dc)))
+      (= op 67) (aset vals da (inc (aget vals db)))
+      (= op 68) (aset vals da (dec (aget vals db)))
+      (= op 69) (aset vals da (not (aget vals db)))
+      (= op 70) (aset vals da (bit-not (aget vals db)))
+      (= op 71) (aset vals da (deref (resolve (aget consts b))))
+      (= op 72)
       (let [spec   (aget consts b)
             slots  (nth spec 0)
             is-int (nth spec 1)
@@ -295,25 +296,25 @@
                          (recur (inc i) (conj out v)))))
             callee (aget vals dc)]
         (aset vals da (apply (if (template? callee) (arity-checked (:fn callee) []) callee) argv)))
-      (= op 72)
-      (let [var-obj (aget vals db)
-            val     (aget vals dc)]
-        (alter-var-root var-obj (constantly val))
-        (aset vals da var-obj))
       (= op 73)
-      (aset vals da (aget vals db))
-      (= op 74)
       (let [var-obj (aget vals db)
             val     (aget vals dc)]
         (alter-var-root var-obj (constantly val))
         (aset vals da var-obj))
+      (= op 74)
+      (aset vals da (aget vals db))
       (= op 75)
-      (aset vals da (ir-closure (aget vals db) []))
+      (let [var-obj (aget vals db)
+            val     (aget vals dc)]
+        (alter-var-root var-obj (constantly val))
+        (aset vals da var-obj))
       (= op 76)
+      (aset vals da (ir-closure (aget vals db) []))
+      (= op 77)
       (let [cls (aget vals db)
             m   (meta cls)]
         (aset vals da (ir-closure (:ir-template m) (conj (:ir-captures m) (aget vals dc)))))
-      (= op 77)
+      (= op 78)
       (let [spec        (aget consts b)
             body-s      (+ base (int (:body spec)))
             handler-s   (:handler spec)
@@ -331,7 +332,7 @@
                               (when finally-fn (invoke-fn-0 finally-fn))
                               r)))]
         (aset vals da res))
-      (and (>= op 50) (<= op 65))
+      (and (>= op 51) (<= op 66))
       (aset vals da (rare-binop op (aget vals db) (aget vals dc)))
       :else
       (throw (ex-info (str "ir.direct: illegal opcode " op)
@@ -628,6 +629,33 @@
           (do (aset ivals (+ base a) (* (aget ivals (+ base b)) c))
               (recur (inc pc) base fp steps))
 
+          ;; OP_SELF_CALL3_II (2-word self-call taking 3 ints and returning unboxed int)
+          (= op 34)
+          (do (when (> steps max-steps) (budget-exceeded!))
+              (let [w1     (aget code (inc pc))
+                    sc3a1  (bit-and (unsigned-bit-shift-right w1 8) 65535)
+                    sc3a2  (bit-and (unsigned-bit-shift-right w1 24) 65535)
+                    callee (deref (aget consts b))
+                    sc3a0  (aget ivals (+ base c))
+                    v1     (aget ivals (+ base sc3a1))
+                    v2     (aget ivals (+ base sc3a2))]
+                (if (= callee self-fn)
+                  (let [nbase (+ base frame-stride)
+                        nfp   (+ fp 3)]
+                    (if (and (<= (+ nbase frame-stride) ivals-len)
+                             (<= nfp frames-len))
+                      (do (aset frames fp (+ pc 2))
+                          (aset frames (inc fp) base)
+                          (aset frames (+ fp 2) (bit-or a 65536))
+                          (aset ivals nbase sc3a0)
+                          (aset ivals (inc nbase) v1)
+                          (aset ivals (+ nbase 2) v2)
+                          (recur 0 nbase nfp (inc steps)))
+                      (do (aset ivals (+ base a) (callee sc3a0 v1 v2))
+                          (recur (+ pc 2) base fp (inc steps)))))
+                  (do (aset ivals (+ base a) (callee sc3a0 v1 v2))
+                      (recur (+ pc 2) base fp (inc steps))))))
+
           :else
           (do (exec-rare! op a b c base code iconsts consts vals ivals closed)
               (recur (inc pc) base fp (inc steps))))))))
@@ -717,7 +745,7 @@
           @s)
         self-call-nids
         (let [s (atom #{})]
-          (when (and int-args? self-var (not var?) (or (= fixed 1) (= fixed 2)))
+          (when (and int-args? self-var (not var?) (or (= fixed 1) (= fixed 2) (= fixed 3)))
             (doseq [nid (range ninsts)]
               (when (= :call (d-op nid f))
                 (let [rs (d-refs nid f)]
@@ -963,7 +991,8 @@
                   (let [argc (dec (count rs))]
                     (cond
                       (= argc 1) (swap! m assoc nid [:self-call1 (nth rs 1) (nth rs 0)])
-                      (= argc 2) (swap! m assoc nid [:self-call2 (nth rs 1) (nth rs 2) (nth rs 0)])))
+                      (= argc 2) (swap! m assoc nid [:self-call2 (nth rs 1) (nth rs 2) (nth rs 0)])
+                      (= argc 3) (swap! m assoc nid [:self-call3 (nth rs 1) (nth rs 2) (nth rs 3) (nth rs 0)])))
 
                   (and (= 2 (count rs))
                        (load-var-resolves-to? f (nth rs 0) count-var))
@@ -993,8 +1022,10 @@
                     (let [spec (get intrinsic-calls nid)
                           kind (nth spec 0)]
                       (bump (nth spec 1))
-                      (when (or (= kind :nth) (= kind :self-call2))
-                        (bump (nth spec 2))))
+                      (when (or (= kind :nth) (= kind :self-call2) (= kind :self-call3))
+                        (bump (nth spec 2)))
+                      (when (= kind :self-call3)
+                        (bump (nth spec 3))))
 
                     :else
                     (doseq [r (d-refs nid f)] (bump r))))))
@@ -1051,9 +1082,10 @@
       (contains? intrinsic-calls nid)
       (let [spec (get intrinsic-calls nid)
             kind (nth spec 0)]
-        (if (or (= kind :nth) (= kind :self-call2))
-          [(nth spec 1) (nth spec 2)]
-          [(nth spec 1)]))
+        (cond
+          (= kind :self-call3) [(nth spec 1) (nth spec 2) (nth spec 3)]
+          (or (= kind :nth) (= kind :self-call2)) [(nth spec 1) (nth spec 2)]
+          :else [(nth spec 1)]))
 
       :else
       (d-refs nid f))))
@@ -1578,6 +1610,10 @@
                         (do (emit! OP_SELF_CALL2_II dst (add-const! self-var true) (reg-of (nth spec 1)))
                             (emit! 0 (reg-of (nth spec 2)) 0 0))
 
+                        (= kind :self-call3)
+                        (do (emit! OP_SELF_CALL3_II dst (add-const! self-var true) (reg-of (nth spec 1)))
+                            (emit! 0 (reg-of (nth spec 2)) (reg-of (nth spec 3)) 0))
+
                         (= kind :count)
                         (let [cs (box-to-slot! (nth spec 1) 0)]
                           (emit! OP_COUNT_I dst cs 0))
@@ -1919,25 +1955,25 @@
         (aset vals 1 x1)
         (run-fc-exec fc vals ivals frames nil 0 nil caps)))))
 
-(defn- run-fc-3iii-pooled [fc st ^long x0 ^long x1 ^long x2 caps]
+(defn- run-fc-3iii-pooled [fc st ^long x0 ^long x1 ^long x2 caps self-fn]
   (let [ivals (. st ivals)]
     (aset ivals 0 x0)
     (aset ivals 1 x1)
     (aset ivals 2 x2)
-    (run-fc-exec fc (. st vals) ivals (. st frames) st 0 nil caps)))
+    (run-fc-exec fc (. st vals) ivals (. st frames) st 3 self-fn caps)))
 
-(defn- run-fc-3iii [fc ^long x0 ^long x1 ^long x2 caps]
+(defn- run-fc-3iii [fc ^long x0 ^long x1 ^long x2 caps self-fn]
   (let [stride (. fc frame-stride)
         nv     (. fc nvals)]
     (if (<= stride 64)
-      (run-fc-3iii-pooled fc (checkout-stack!) x0 x1 x2 caps)
+      (run-fc-3iii-pooled fc (checkout-stack!) x0 x1 x2 caps self-fn)
       (let [vals   (object-array nv)
             ivals  (long-array (. fc nivals))
             frames (long-array 192)]
         (aset ivals 0 x0)
         (aset ivals 1 x1)
         (aset ivals 2 x2)
-        (run-fc-exec fc vals ivals frames nil 0 nil caps)))))
+        (run-fc-exec fc vals ivals frames nil 3 self-fn caps)))))
 
 (defn- run-fc-3vvv-pooled [fc st x0 x1 x2 caps]
   (let [vals (. st vals)]
@@ -2187,10 +2223,19 @@
           (run-fc-leaf8-loop int-fc x0 x1 x2 *max-steps*)
           (run-fc-3vvv (get-boxed-code cf) x0 x1 x2 caps)))
 
+      (. int-fc has-self-call?)
+      (let [self-at (atom nil)
+            inv     (fn [x0 x1 x2]
+                      (if (and (int? x0) (int? x1) (int? x2))
+                        (run-fc-3iii int-fc x0 x1 x2 caps @self-at)
+                        (run-fc-3vvv (get-boxed-code cf) x0 x1 x2 caps)))]
+        (reset! self-at inv)
+        inv)
+
       :else
       (fn [x0 x1 x2]
         (if (and (int? x0) (int? x1) (int? x2))
-          (run-fc-3iii int-fc x0 x1 x2 caps)
+          (run-fc-3iii int-fc x0 x1 x2 caps nil)
           (run-fc-3vvv (get-boxed-code cf) x0 x1 x2 caps))))))
 
 (defn arity-checked

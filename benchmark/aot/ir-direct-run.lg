@@ -1,0 +1,9 @@
+;; Run a single benchmark fixture under *ir-direct* true (lowered IR-direct VM).
+;; Usage: letgo-ir-direct -source-paths benchmark/aot/src benchmark/aot/ir-direct-run.lg <name>
+(require 'ir.passes.pipeline)
+(require 'ir.direct)
+(let [bench-name (first *command-line-args*)
+      bench-ns   (symbol (str "bench." bench-name))]
+  (binding [*ir-direct* true]
+    (require bench-ns))
+  ((resolve (symbol (str bench-ns "/run")))))

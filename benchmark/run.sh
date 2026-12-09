@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Benchmark let-go (bytecode VM) against let-go AOT (IR-lowered to native Go),
-# babashka, and Clojure JVM.
+# Benchmark let-go (bytecode VM) against let-go ir-direct (*ir-direct*),
+# let-go AOT (IR-lowered to native Go), babashka, and Clojure JVM.
 # Requires: hyperfine, bb, clj, go, python3
 #
-# The VM and AOT legs run the IDENTICAL driver + fixture (benchmark/aot/) —
-# only the binary differs: the plain build dispatches bytecode, the lg_bench-
-# tagged build (produced by benchmark/aot/build.lg) dispatches the same vars
-# to IR-lowered native Go. babashka and Clojure run the plain .clj scripts,
-# which contain the same workloads.
+# The VM, ir-direct, and AOT legs run the IDENTICAL fixture (benchmark/aot/) —
+# bytecode runs through the plain binary, ir-direct compiles the fixture under
+# *ir-direct* true on a -tags gogen_ir binary, and AOT dispatches the same vars
+# compiled natively to Go under lg_bench. babashka and Clojure run the plain
+# .clj scripts, which contain the same workloads.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
@@ -65,16 +65,25 @@ else
     RUNS=10
 fi
 
-# --- Build both let-go binaries ---
+# --- Build all three let-go binaries ---
 echo "Building let-go (VM)..."
 cd "$PROJECT_DIR"
 go build -ldflags="-s -w" -o "$SCRIPT_DIR/letgo" .
+
+echo "Building let-go (ir-direct)..."
+go build -tags gogen_ir -ldflags="-s -w" -o "$SCRIPT_DIR/letgo-ir-direct" .
 
 echo "Building let-go (AOT)..."
 "$SCRIPT_DIR/letgo" "$SCRIPT_DIR/aot/build.lg" --out "benchmark/letgo-aot"
 
 LETGO="$SCRIPT_DIR/letgo"
+LETGO_IR_DIRECT="$SCRIPT_DIR/letgo-ir-direct"
 LETGO_AOT="$SCRIPT_DIR/letgo-aot"
+
+cleanup_binaries() {
+    rm -f "$SCRIPT_DIR/letgo" "$SCRIPT_DIR/letgo-ir-direct" "$SCRIPT_DIR/letgo-aot"
+}
+trap cleanup_binaries EXIT
 
 # --- Pinned-release baseline leg ---
 #
@@ -158,16 +167,24 @@ if [ ${#BENCHMARKS[@]} -eq 0 ]; then
     exit 1
 fi
 
-# Per-benchmark commands for the two let-go legs (identical driver + fixture).
-lg_vm_cmd()  { echo "$LETGO -source-paths $AOT_SRC $SCRIPT_DIR/aot/drivers/$1.lg"; }
-lg_aot_cmd() { echo "$LETGO_AOT -source-paths $AOT_SRC $SCRIPT_DIR/aot/drivers/$1.lg"; }
+echo "Verifying let-go (ir-direct) dispatch..."
+for bench in "${BENCHMARKS[@]}"; do
+    name="$(benchmark_name "$bench")"
+    "$LETGO_IR_DIRECT" -source-paths "$AOT_SRC" -e "(require 'ir.passes.pipeline) (require 'ir.direct) (reset-ir-direct-counts!) (binding [*ir-direct* true] (require 'bench.${name})) (let [c @*ir-direct-counts*] (when (or (= 0 (:direct c)) (> (:fallback c) 0)) (println \"ir-direct verify ERROR: bench.${name}\" c) (os/exit 2)))" >/dev/null
+done
+
+# Per-benchmark commands for the let-go legs (identical fixtures).
+lg_vm_cmd()        { echo "$LETGO -source-paths $AOT_SRC $SCRIPT_DIR/aot/drivers/$1.lg"; }
+lg_ir_direct_cmd() { echo "$LETGO_IR_DIRECT -source-paths $AOT_SRC $SCRIPT_DIR/aot/ir-direct-run.lg $1"; }
+lg_aot_cmd()       { echo "$LETGO_AOT -source-paths $AOT_SRC $SCRIPT_DIR/aot/drivers/$1.lg"; }
 # Baseline runs the IDENTICAL driver + fixture as the VM leg — only the binary
 # differs, which is what makes the delta attributable to our own changes.
-lg_base_cmd() { echo "$BASELINE -source-paths $AOT_SRC $SCRIPT_DIR/aot/drivers/$1.lg"; }
+lg_base_cmd()      { echo "$BASELINE -source-paths $AOT_SRC $SCRIPT_DIR/aot/drivers/$1.lg"; }
 
 # --- Gather system info ---
 
 LETGO_SIZE=$(ls -lh "$LETGO" | awk '{print $5}')
+LETGO_IR_DIRECT_SIZE=$(ls -lh "$LETGO_IR_DIRECT" | awk '{print $5}')
 LETGO_AOT_SIZE=$(ls -lh "$LETGO_AOT" | awk '{print $5}')
 BB_VERSION=""
 BB_SIZE=""
@@ -198,7 +215,7 @@ CPU_INFO="$(sysctl -n machdep.cpu.brand_string 2>/dev/null || cat /proc/cpuinfo 
 echo ""
 echo "=== Environment ==="
 echo "System: $(uname -ms), $CPU_INFO"
-echo "let-go VM: $LETGO_SIZE binary | let-go AOT: $LETGO_AOT_SIZE binary"
+echo "let-go VM: $LETGO_SIZE binary | let-go ir-direct: $LETGO_IR_DIRECT_SIZE binary | let-go AOT: $LETGO_AOT_SIZE binary"
 [ -n "$BASELINE" ] && echo "baseline: $BASELINE_REF ($BASELINE_SIZE binary)"
 [ -n "$BB" ] && echo "babashka: $BB_VERSION ($BB_SIZE binary)"
 [ -n "$CLJ" ] && echo "clojure: $CLJ_VERSION"
@@ -212,6 +229,7 @@ echo "=== Startup Time ==="
 STARTUP_JSON="/tmp/bench_startup.json"
 STARTUP_ARGS=(--warmup "$WARMUP" --runs "$RUNS" --export-json "$STARTUP_JSON")
 STARTUP_ARGS+=("-n" "let-go" "$LETGO -e nil")
+STARTUP_ARGS+=("-n" "let-go ir-direct" "$LETGO_IR_DIRECT -e nil")
 STARTUP_ARGS+=("-n" "let-go AOT" "$LETGO_AOT -e nil")
 [ -n "$BASELINE" ] && STARTUP_ARGS+=("-n" "baseline $BASELINE_REF" "$BASELINE -e nil")
 [ -n "$BB" ] && STARTUP_ARGS+=("-n" "babashka" "bb -e nil")
@@ -240,6 +258,7 @@ measure_mem() {
 
 echo "Running: nil (startup only)"
 LETGO_STARTUP_MEM=$(measure_mem "$LETGO -e nil" "let-go" | tail -1)
+LETGO_IR_DIRECT_STARTUP_MEM=$(measure_mem "$LETGO_IR_DIRECT -e nil" "let-go ir-direct" | tail -1)
 LETGO_AOT_STARTUP_MEM=$(measure_mem "$LETGO_AOT -e nil" "let-go AOT" | tail -1)
 BB_STARTUP_MEM=""
 [ -n "$BB" ] && BB_STARTUP_MEM=$(measure_mem "bb -e nil" "babashka" | tail -1)
@@ -249,6 +268,7 @@ CLJ_STARTUP_MEM=""
 echo ""
 echo "Running: fib 35 (compute-heavy)"
 LETGO_FIB_MEM=$(measure_mem "$(lg_vm_cmd fib)" "let-go" | tail -1)
+LETGO_IR_DIRECT_FIB_MEM=$(measure_mem "$(lg_ir_direct_cmd fib)" "let-go ir-direct" | tail -1)
 LETGO_AOT_FIB_MEM=$(measure_mem "$(lg_aot_cmd fib)" "let-go AOT" | tail -1)
 BB_FIB_MEM=""
 [ -n "$BB" ] && BB_FIB_MEM=$(measure_mem "bb benchmark/fib.clj" "babashka" | tail -1)
@@ -258,6 +278,7 @@ CLJ_FIB_MEM=""
 echo ""
 echo "Running: reduce 1M (large collection)"
 LETGO_REDUCE_MEM=$(measure_mem "$(lg_vm_cmd reduce)" "let-go" | tail -1)
+LETGO_IR_DIRECT_REDUCE_MEM=$(measure_mem "$(lg_ir_direct_cmd reduce)" "let-go ir-direct" | tail -1)
 LETGO_AOT_REDUCE_MEM=$(measure_mem "$(lg_aot_cmd reduce)" "let-go AOT" | tail -1)
 BB_REDUCE_MEM=""
 [ -n "$BB" ] && BB_REDUCE_MEM=$(measure_mem "bb benchmark/reduce.clj" "babashka" | tail -1)
@@ -278,6 +299,7 @@ for bench in "${BENCHMARKS[@]}"; do
 
     JSON="/tmp/bench_${name}.json"
     CMDS=("-n" "let-go" "$(lg_vm_cmd "$name")")
+    CMDS+=("-n" "let-go ir-direct" "$(lg_ir_direct_cmd "$name")")
     CMDS+=("-n" "let-go AOT" "$(lg_aot_cmd "$name")")
     [ -n "$BASELINE" ] && CMDS+=("-n" "baseline $BASELINE_REF" "$(lg_base_cmd "$name")")
     [ -n "$BB" ] && CMDS+=("-n" "babashka" "bb $bench")
@@ -311,9 +333,16 @@ json_path, baseline_ref, name, threshold_text = sys.argv[1:]
 threshold = float(threshold_text)
 with open(json_path) as f:
     d = json.load(f)
+def extract(r):
+    name = (r.get('name') or r.get('command') or '').strip()
+    if 'summary' in r and 'time_wall_clock' in r['summary']:
+        s = r['summary']['time_wall_clock']
+        return {'name': name, 'mean': s['mean'], 'stddev': s['stddev'], 'median': s.get('median', s['mean'])}
+    return {'name': name, 'mean': r['mean'], 'stddev': r['stddev'], 'median': r.get('median', r['mean'])}
+
 # Median, not mean: a single scheduling hiccup skews the mean badly on a busy
 # machine, and the check should not cry wolf over one outlier run.
-by = {r['command'].strip(): r for r in d['results']}
+by = {e['name']: e for e in (extract(r) for r in d['results'])}
 cur, base = by.get('let-go'), by.get(f'baseline {baseline_ref}')
 if cur is None or base is None or not base.get('median'):
     sys.exit(0)
@@ -347,7 +376,7 @@ fi
 if [ "$FILTER_MODE" -eq 1 ]; then
     echo ""
     echo "=== Done (filter mode — results.md not updated) ==="
-    rm -f "$SCRIPT_DIR/letgo" "$SCRIPT_DIR/letgo-aot"
+    rm -f "$SCRIPT_DIR/letgo" "$SCRIPT_DIR/letgo-ir-direct" "$SCRIPT_DIR/letgo-aot"
     [ "$REGRESSION_FOUND" -eq 1 ] && [ -n "${BASELINE_STRICT:-}" ] && exit 1
     exit 0
 fi
@@ -363,18 +392,17 @@ All benchmarks use [hyperfine](https://github.com/sharkdp/hyperfine) with $WARMU
 and $RUNS timed runs per benchmark. Times shown are mean ± σ wall-clock time. Peak memory is
 measured via \`/usr/bin/time -l\` (median of 3 runs).
 
-**let-go** and **let-go AOT** run the identical driver + fixture (\`benchmark/aot/\`): the
-same program, through the same binary entry point — the only difference is dispatch. The
-plain build executes bytecode on the VM; the AOT build (produced by
-\`benchmark/aot/build.lg\`) carries the same namespaces IR-lowered to native Go, registered
-as overrides, so the same \`(bench.<name>/run)\` call dispatches to compiled Go. Wall-clock
-includes binary startup and namespace load for both legs. babashka and Clojure JVM run the
-plain \`.clj\` scripts, which contain the same workloads as the fixtures.
+**let-go**, **let-go ir-direct**, and **let-go AOT** run the identical fixture (\`benchmark/aot/\`):
+- **let-go**: plain build executing bytecode on the VM.
+- **let-go ir-direct**: \`-tags gogen_ir\` build loading \`bench.<name>\` under \`*ir-direct* true\` via \`benchmark/aot/ir-direct-run.lg\`, running the pure-\`.lg\` IR-direct VM (whose own runtime is lowered to Go).
+- **let-go AOT**: \`lg_bench\`-tagged build (produced by \`benchmark/aot/build.lg\`) dispatching \`(bench.<name>/run)\` directly to Go-lowered fixture code.
+
+Wall-clock includes binary startup and namespace load (plus \`ir.passes.pipeline\` / \`ir.direct\` load and compile time for \`let-go ir-direct\`). babashka and Clojure JVM run the plain \`.clj\` scripts, which contain the same workloads as the fixtures.
 
 ${BASELINE:+**baseline $BASELINE_REF** is a binary built from that pinned release, running the same
-driver + fixture as the VM leg. It exists because the VM and AOT legs are both built from
-the working tree: a regression in shared runtime code moves both, so the VM-vs-AOT ratio
-stays flat and hides it. The baseline is the fixed reference that makes it visible.
+driver + fixture as the VM leg. It exists because the VM, ir-direct, and AOT legs are built from
+the working tree: a regression in shared runtime code moves them together, so internal ratios
+stay flat and hide it. The baseline is the fixed reference that makes it visible.
 
 }Clojure JVM times include full JVM startup (~350-500ms) which dominates short benchmarks.
 
@@ -382,11 +410,11 @@ stays flat and hides it. The baseline is the fixed reference that makes it visib
 
 **Runtimes:**
 
-| | let-go | let-go AOT | babashka | clojure JVM |
-|---|---|---|---|---|
-| **Version** | — | — | ${BB_VERSION:-—} | ${CLJ_VERSION:-—} |
-| **Platform** | Go bytecode VM | IR-lowered native Go | GraalVM native | JVM (HotSpot) |
-| **Binary/runtime size** | **$LETGO_SIZE** | $LETGO_AOT_SIZE | ${BB_SIZE:-—} | ${JDK_SIZE:-—} |
+| | let-go | let-go ir-direct | let-go AOT | babashka | clojure JVM |
+|---|---|---|---|---|---|
+| **Version** | — | — | — | ${BB_VERSION:-—} | ${CLJ_VERSION:-—} |
+| **Platform** | Go bytecode VM | IR-direct VM (\`gogen_ir\`) | IR-lowered native Go | GraalVM native | JVM (HotSpot) |
+| **Binary/runtime size** | **$LETGO_SIZE** | $LETGO_IR_DIRECT_SIZE | $LETGO_AOT_SIZE | ${BB_SIZE:-—} | ${JDK_SIZE:-—} |
 
 ### Startup Time
 
@@ -402,11 +430,18 @@ def fmt(mean, stddev):
         return f'{mean*1000:.1f}ms ± {stddev*1000:.1f}ms'
     return f'{mean:.3f}s ± {stddev:.3f}s'
 
+def extract(r):
+    name = (r.get('name') or r.get('command') or '').strip()
+    if 'summary' in r and 'time_wall_clock' in r['summary']:
+        s = r['summary']['time_wall_clock']
+        return name, s['mean'], s['stddev'], s.get('median', s['mean'])
+    return name, r['mean'], r['stddev'], r.get('median', r['mean'])
+
 entries = []
 for r in d['results']:
-    name = r['command'].strip()
+    name, mean, stddev, _ = extract(r)
     if name == 'clojure': name = 'clojure JVM'
-    entries.append((name, r['mean'], r['stddev']))
+    entries.append((name, mean, stddev))
 
 lg_mean = next(e[1] for e in entries if e[0] == 'let-go')
 best = min(e[1] for e in entries)
@@ -443,18 +478,21 @@ def row(label, vals):
 rows = [
     ('startup (nil)', [
         ('${LETGO_STARTUP_MEM}MB', parse_mb('${LETGO_STARTUP_MEM}')),
+        ('${LETGO_IR_DIRECT_STARTUP_MEM}MB', parse_mb('${LETGO_IR_DIRECT_STARTUP_MEM}')),
         ('${LETGO_AOT_STARTUP_MEM}MB', parse_mb('${LETGO_AOT_STARTUP_MEM}')),
         ('${BB_STARTUP_MEM:-—}MB', parse_mb('${BB_STARTUP_MEM}')),
         ('${CLJ_STARTUP_MEM:-—}MB', parse_mb('${CLJ_STARTUP_MEM}')),
     ]),
     ('fib(35)', [
         ('${LETGO_FIB_MEM}MB', parse_mb('${LETGO_FIB_MEM}')),
+        ('${LETGO_IR_DIRECT_FIB_MEM}MB', parse_mb('${LETGO_IR_DIRECT_FIB_MEM}')),
         ('${LETGO_AOT_FIB_MEM}MB', parse_mb('${LETGO_AOT_FIB_MEM}')),
         ('${BB_FIB_MEM:-—}MB', parse_mb('${BB_FIB_MEM}')),
         ('${CLJ_FIB_MEM:-—}MB', parse_mb('${CLJ_FIB_MEM}')),
     ]),
     ('reduce 1M', [
         ('${LETGO_REDUCE_MEM}MB', parse_mb('${LETGO_REDUCE_MEM}')),
+        ('${LETGO_IR_DIRECT_REDUCE_MEM}MB', parse_mb('${LETGO_IR_DIRECT_REDUCE_MEM}')),
         ('${LETGO_AOT_REDUCE_MEM}MB', parse_mb('${LETGO_AOT_REDUCE_MEM}')),
         ('${BB_REDUCE_MEM:-—}MB', parse_mb('${BB_REDUCE_MEM}')),
         ('${CLJ_REDUCE_MEM:-—}MB', parse_mb('${CLJ_REDUCE_MEM}')),
@@ -464,8 +502,8 @@ rows = [
 print()
 print('### Peak Memory Usage (RSS)')
 print()
-print('| Workload | let-go | let-go AOT | babashka | clojure JVM |')
-print('|---|---|---|---|---|')
+print('| Workload | let-go | let-go ir-direct | let-go AOT | babashka | clojure JVM |')
+print('|---|---|---|---|---|---|')
 for label, vals in rows:
     print(row(label, vals))
 " >> "$RESULTS_FILE"
@@ -478,11 +516,11 @@ EOF
 
 {
 if [ -n "$BASELINE" ]; then
-    echo "| Benchmark | let-go | let-go AOT | baseline $BASELINE_REF | babashka | clojure JVM |"
-    echo "|---|---|---|---|---|---|"
+    echo "| Benchmark | let-go | let-go ir-direct | let-go AOT | baseline $BASELINE_REF | babashka | clojure JVM |"
+    echo "|---|---|---|---|---|---|---|"
 else
-    echo "| Benchmark | let-go | let-go AOT | babashka | clojure JVM |"
-    echo "|---|---|---|---|---|"
+    echo "| Benchmark | let-go | let-go ir-direct | let-go AOT | babashka | clojure JVM |"
+    echo "|---|---|---|---|---|---|"
 fi
 
 for bench in "${BENCHMARKS[@]}"; do
@@ -501,14 +539,22 @@ def fmt(mean, stddev):
         return f'{mean*1000:.1f}ms ± {stddev*1000:.1f}ms'
     return f'{mean:.3f}s ± {stddev:.3f}s'
 
+def extract(r):
+    name = (r.get('name') or r.get('command') or '').strip()
+    if 'summary' in r and 'time_wall_clock' in r['summary']:
+        s = r['summary']['time_wall_clock']
+        return name, s['mean'], s['stddev'], s.get('median', s['mean'])
+    return name, r['mean'], r['stddev'], r.get('median', r['mean'])
+
 results = {}
 for r in d['results']:
-    cmd = r['command'].strip()
-    if cmd == 'let-go': results['letgo'] = (fmt(r['mean'], r['stddev']), r['mean'])
-    elif cmd == 'let-go AOT': results['aot'] = (fmt(r['mean'], r['stddev']), r['mean'])
-    elif cmd == 'babashka': results['bb'] = (fmt(r['mean'], r['stddev']), r['mean'])
-    elif cmd == 'clojure': results['clj'] = (fmt(r['mean'], r['stddev']), r['mean'])
-    elif cmd == f'baseline {baseline_ref}': results['base'] = (fmt(r['mean'], r['stddev']), r['mean'])
+    cmd, mean, stddev, _ = extract(r)
+    if cmd == 'let-go': results['letgo'] = (fmt(mean, stddev), mean)
+    elif cmd == 'let-go ir-direct': results['irdirect'] = (fmt(mean, stddev), mean)
+    elif cmd == 'let-go AOT': results['aot'] = (fmt(mean, stddev), mean)
+    elif cmd == 'babashka': results['bb'] = (fmt(mean, stddev), mean)
+    elif cmd == 'clojure': results['clj'] = (fmt(mean, stddev), mean)
+    elif cmd == f'baseline {baseline_ref}': results['base'] = (fmt(mean, stddev), mean)
 
 best = min(v[1] for v in results.values())
 lg_mean = results.get('letgo', (None, 1.0))[1]
@@ -518,12 +564,12 @@ def cell(key):
         return chr(0x2014)
     s, mean = results[key]
     ratio = mean / lg_mean if lg_mean else 0
-    tag = f' ({ratio:.1f}x)' if key != 'letgo' else ' (1.0x)'
+    tag = f' ({ratio:.2f}x)' if key != 'letgo' else ' (1.00x)'
     if mean == best:
         return f'**{s}**{tag}'
     return f'{s}{tag}'
 
-cols = ['letgo', 'aot'] + (['base'] if baseline else []) + ['bb', 'clj']
+cols = ['letgo', 'irdirect', 'aot'] + (['base'] if baseline else []) + ['bb', 'clj']
 print(f'| {name} | ' + ' | '.join(cell(c) for c in cols) + ' |')
 PY
 done
@@ -538,7 +584,7 @@ echo ""
 cat "$RESULTS_FILE"
 
 # Cleanup
-rm -f "$SCRIPT_DIR/letgo" "$SCRIPT_DIR/letgo-aot"
+rm -f "$SCRIPT_DIR/letgo" "$SCRIPT_DIR/letgo-ir-direct" "$SCRIPT_DIR/letgo-aot"
 
 # BASELINE_STRICT=1 turns the regression check into a gate (for CI).
 if [ "$REGRESSION_FOUND" -eq 1 ] && [ -n "${BASELINE_STRICT:-}" ]; then

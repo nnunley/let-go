@@ -1,13 +1,15 @@
 # Benchmarks
 
-Compares the let-go bytecode VM against let-go AOT (the same code IR-lowered
-to native Go), babashka, and Clojure JVM.
+Compares the let-go bytecode VM against let-go ir-direct (`*ir-direct*` with
+`-tags gogen_ir`), let-go AOT (the same code IR-lowered to native Go), babashka,
+and Clojure JVM.
 
-The VM and AOT legs run the **identical driver + fixture** — only dispatch
-differs. The plain build executes bytecode; the AOT build carries the same
-namespaces lowered to native Go (via the self-hosted IR pipeline) and
-registered as overrides, so the same `(bench.<name>/run)` call lands in
-compiled Go.
+The VM, ir-direct, and AOT legs run the **identical fixture** — only execution
+differs. The plain build executes bytecode; the ir-direct leg builds with
+`-tags gogen_ir` and compiles the fixture under `*ir-direct* true` via
+`benchmark/aot/ir-direct-run.lg`; the AOT build carries the same namespaces
+lowered to native Go (via the self-hosted IR pipeline) and registered as
+overrides, so the same `(bench.<name>/run)` call lands in compiled Go.
 
 ## Prerequisites
 
@@ -36,13 +38,14 @@ bash benchmark/run.sh
 This:
 
 1. builds the plain let-go binary (`go build -ldflags="-s -w"`),
-2. builds the AOT binary — `benchmark/aot/build.lg` lowers every fixture in
+2. builds the ir-direct binary (`go build -tags gogen_ir -ldflags="-s -w"`) and verifies every selected fixture compiles with `:fallback 0`,
+3. builds the AOT binary — `benchmark/aot/build.lg` lowers every fixture in
    `benchmark/aot/src/bench/*.lg` to native Go, wires the lowered packages
    into one `lg_bench`-tagged build, and **fails if any fixture silently
    falls back to bytecode**,
-3. measures startup, peak RSS, and all seven workloads with hyperfine
+4. measures startup, peak RSS, and all seven workloads with hyperfine
    (3 warmups, 10 timed runs each), strictly sequentially,
-4. regenerates `benchmark/results.md`.
+5. regenerates `benchmark/results.md`.
 
 A full run takes several minutes. Don't run anything CPU-heavy alongside it —
 the benchmarks compete for cores and the numbers will be garbage.
@@ -68,6 +71,7 @@ benchmark/
   aot/
     src/bench/*.lg      # the same workloads as fixtures: (ns bench.<name>) + 0-arg run
     drivers/*.lg        # per-benchmark driver: (require 'bench.<name>) (bench.<name>/run)
+    ir-direct-run.lg    # ir-direct runner: requires bench.<name> under *ir-direct* true and calls run
     build.lg            # lowers fixtures, builds the tagged letgo-aot binary, verifies
                         # native dispatch, cleans up everything it generated
   run.sh                # orchestrates builds + hyperfine + results.md generation
