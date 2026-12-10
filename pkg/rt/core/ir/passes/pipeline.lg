@@ -25,14 +25,11 @@
 
 (ns ir.passes.pipeline
   (:require
-   [graph :as g]
    [ir.build]
    [ir.data :refer [reset-types!]]
    [ir.direct :as direct]
    [ir.forms :as forms]
    [ir.lattice :as lat]
-   [ir.lower :as lower]
-   [ir.lower-go :as lower-go]
    [ir.passes.branchfold :refer [branchfold branchfold-constants]]
    [ir.passes.constfold :refer [constfold]]
    [ir.passes.cse :refer [cse]]
@@ -40,16 +37,65 @@
    [ir.passes.fusion :refer [fusion]]
    [ir.passes.infer-arg-types :refer [infer-arg-types]]
    [ir.passes.inline]
-   [ir.passes.lambda-lift]
    [ir.passes.legalize :refer [legalize-fn!]]
    [ir.passes.licm :refer [licm]]
-   [ir.passes.liveness :as lv]
    [ir.passes.typeinfer :refer [typeinfer]]
    [ir.validate :refer [validate-fn!]]))
 
-;; Module-load injection: wire ir.passes.liveness/reachable-nids into lower-go's atom.
-;; Bare require + resolve defers reference resolution to runtime, handling bootstrap module-load order.
-(lower-go/set-reachable-nids-fn! (resolve 'ir.passes.liveness/reachable-nids))
+(defn- lazy-fn
+  "Resolve and deref ns-sym/var-sym, requiring ns-sym on demand if not yet
+   loaded so unused backends (Go AOT, bytecode lowering, lambda-lift) stay
+   unloaded on *ir-direct* paths."
+  [ns-sym var-sym]
+  (let [v (and (find-ns ns-sym) (ns-resolve ns-sym var-sym))]
+    (if (and v (some? @v))
+      @v
+      (do
+        (require ns-sym)
+        (let [v2 (ns-resolve ns-sym var-sym)]
+          (when-not v2
+            (throw (ex-info (str "ir.passes.pipeline: unresolved " ns-sym "/" var-sym)
+                            {:ns ns-sym :var var-sym})))
+          @v2)))))
+
+(defn- return-type-class [t]
+  (cond
+    (and (vector? t) (= :dtype (first t)) (= 2 (count t))) [:dtype (second t)]
+    (and (vector? t) (= :array (first t)) (= 2 (count t))) :array
+    (or (= t :int) (= t [:const :int 0]))        :int
+    (or (= t :float) (= t [:const :float 0.0]))  :float
+    (or (= t :bool) (= t :true) (= t :false))    :bool
+    (= t :string)                                :string
+    (= t :char)                                  :char
+    (or (= t :ratio) (= t :number) (= t :unknown) (= t :any) (= t :nil)) :value
+    (contains? #{:vector :map :set :list :cons :lazyseq :seq
+                 :transient-vector :transient-map :transient-set} t) :value
+    (and (vector? t) (= (first t) :union))       :value
+    :else nil))
+
+(defn- return-ref-ids [f]
+  (loop [blocks (ir/blocks f) out []]
+    (if (empty? blocks)
+      out
+      (let [term (ir/block-term (first blocks) f)]
+        (cond
+          (nil? term) (recur (rest blocks) out)
+          (= (ir/op term f) :return)
+          (let [refs (ir/refs term f)]
+            (if (= 1 (count refs))
+              (recur (rest blocks) (conj out (nth refs 0)))
+              nil))
+          :else (recur (rest blocks) out))))))
+
+(defn- returns-as? [f t]
+  (let [s (return-type-class t)]
+    (when (some? s)
+      (let [ret-ids (return-ref-ids f)]
+        (when (and ret-ids (pos? (count ret-ids)))
+          (let [classes (map (fn [nid] (return-type-class (ir/type-of nid f))) ret-ids)]
+            (and (every? some? classes)
+                 (= 1 (count (distinct classes)))
+                 (= s (first classes)))))))))
 
 (defn- infer-types! [f]
   (let [state0 (lat/seed-state-from-inst-types! (lat/new-typeinfra-state f) f)
@@ -93,17 +139,17 @@
               (assoc (or ir.passes.typeinfer/*declared-return-types* {}) fname t)
               (dissoc ir.passes.typeinfer/*declared-return-types* fname))]
     (infer-types! f))
-  (or (nil? t) (lower-go/returns-as? f t)))
+  (or (nil? t) (returns-as? f t)))
 
 (defn- run-typeinfra-epoch [f]
   (infer-types! f)
   (let [fname (str (ir/fn-name f))
         decl  (get ir.passes.typeinfer/*declared-return-types* fname)]
     (when-not (if decl
-                (lower-go/returns-as? f decl)
+                (returns-as? f decl)
                 (or (not *infer-self-returns*)
                     (not (has-self-call? f))
-                    (some (fn [t] (lower-go/returns-as? f t)) self-return-guesses)))
+                    (some (fn [t] (returns-as? f t)) self-return-guesses)))
       (or (some (fn [t] (infer-with-self-return! f fname t))
                 (if decl [] self-return-guesses))
           (infer-with-self-return! f fname nil))))
@@ -212,7 +258,7 @@
                   entry)))
         default-pass-list))
 
-(defn- optimize-fn-uniform [f]
+(defn optimize-fn-uniform [f]
   (legalize-fn! f)
   (validate-fn! f "build")
   (run-pass-list f uniform-pass-list))
@@ -250,7 +296,7 @@
       (if (some? (resolve spec-name))
         nil
         (let [spec-ir (ir.passes.inline/specialize-fold desc n)
-              chunk   (lower/lower (optimize-fn spec-ir))
+              chunk   ((lazy-fn 'ir.lower 'lower) (optimize-fn spec-ir))
               arity   (+ (:rest-index desc) n)
               v       (intern *ns* spec-name (chunk->fn arity false chunk))]
           (swap! *realized-folds* assoc k v)
@@ -294,233 +340,6 @@
   f)
 
 (declare expand-all)
-
-(declare dt-rewrite-field dt-rewrite-let dt-rewrite-fn)
-
-;; Binding forms with a clean `[target init ...]` vector (no for/doseq-style
-;; :let/:when modifiers). Their inits are rewritten in the outer scope; their
-;; targets shadow field names inside the body. Mirrors core.lg's -dt-let-like.
-;; NB: set literals read as set VALUES (not as (hash-set ..) forms); the
-;; explicit (set '(...)) build is kept for symmetry with core.lg's table.
-(def -dt-field-let-like
-  (set '(let let* loop loop* when-let when-let* if-let if-let*
-          when-some if-some binding with-open with-local-vars dotimes)))
-
-;; Symbols a binding target introduces (conservative over destructuring: every
-;; symbol in the pattern except &).
-(defn- dt-collect-syms [form]
-  (cond
-    (and (symbol? form) (not= form '&)) (list form)
-    (vector? form) (apply concat (map dt-collect-syms form))
-    (map? form) (apply concat (map (fn [e] (dt-collect-syms (vec e))) (seq form)))
-    :else nil))
-
-(defn- dt-rewrite-field
-  "Rewrite bare field symbols in a deftype method body into (. this field)
-   member-access forms (lowered natively by build-dot/:dot), honoring lexical
-   shadowing: a field symbol rebound by the method params or an inner let/loop/
-   fn binding is left untouched. `bound` is the set of locally-bound symbols in
-   scope. Mirrors core.lg's -dt-rewrite (the bytecode path), minus mutable-field
-   / set! handling — the native deftype path is immutable. Other macros are
-   expanded before rewriting, so for/doseq/letfn shadow through the binding
-   forms they expand to."
-  [fieldset this-sym bound form]
-  ;; Dispatches on the collection lattice, mirroring core.lg's -dt-rewrite.
-  ;; Associative arms precede vector? because a map entry IS a vector. Other
-  ;; non-sequential values pass through as atoms.
-  (cond
-    (symbol? form)
-    (if (and (contains? fieldset form) (not (contains? bound form)))
-      (list '. this-sym form)
-      form)
-    ;; Rewriting can make distinct source forms equal (a bare field and its
-    ;; explicit accessor), and rebuilding a host map or set would keep only one
-    ;; of them, dropping an evaluation. An unchanged literal stays a literal; a
-    ;; changed one becomes a constructor call that keeps every slot. Exactly
-    ;; what core.lg's -dt-rewrite does, so both backends see the same shape.
-    ;;
-    ;; This runs BEFORE expand-all macroexpands the body, so it must not
-    ;; introduce compiler-only nodes here: a macro that inspects its argument
-    ;; with map?/set? would see a SetForm/MapForm record instead of the source
-    ;; literal and take the wrong branch (native returned [:other :other] where
-    ;; bytecode returned [:map :set]). expand-all substitutes the slot-
-    ;; preserving forms afterwards, once macros have consumed their arguments.
-    (map? form)
-    (let [original (vec (map (fn [e] [(nth e 0) (nth e 1)]) (seq form)))
-          entries  (vec (map (fn [e] [(dt-rewrite-field fieldset this-sym bound (nth e 0))
-                                      (dt-rewrite-field fieldset this-sym bound (nth e 1))])
-                             original))]
-      (if (= entries original)
-        form
-        (apply list 'clojure.core/array-map
-               (reduce (fn [acc e] (conj (conj acc (nth e 0)) (nth e 1))) [] entries))))
-    (set? form)
-    (let [original (vec (seq form))
-          elements (vec (map (fn [x] (dt-rewrite-field fieldset this-sym bound x)) original))]
-      (if (= elements original)
-        form
-        (apply list 'clojure.core/hash-set elements)))
-    (vector? form)
-    (vec (map (fn [x] (dt-rewrite-field fieldset this-sym bound x)) form))
-    (not (seq? form)) form
-    (empty? form) form
-    :else
-    (let [h (first form)]
-      (cond
-        (= h 'quote) form
-        (and (contains? -dt-field-let-like h) (vector? (second form)))
-        (dt-rewrite-let fieldset this-sym bound form)
-        (or (= h 'fn) (= h 'fn*))
-        (dt-rewrite-fn fieldset this-sym bound form)
-        :else
-        ;; Expand a macro before rewriting inside it, so it receives source
-        ;; literals and symbols rather than rewritten ones. Mirrors core.lg.
-        (let [expanded (if (and (symbol? h) (not (contains? bound h)) (not (contains? fieldset h)))
-                         (macroexpand form)
-                         form)]
-          (if (= expanded form)
-            (apply list (map (fn [x] (dt-rewrite-field fieldset this-sym bound x)) form))
-            (dt-rewrite-field fieldset this-sym bound expanded)))))))
-
-(defn- dt-rewrite-let [fieldset this-sym bound form]
-  (let [h    (first form)
-        bvec (second form)
-        body (next (next form))]
-    (loop [v (seq bvec) b bound out []]
-      (if (or (nil? v) (nil? (next v)))
-        (apply list h (vec out)
-               (map (fn [x] (dt-rewrite-field fieldset this-sym b x)) body))
-        (let [target   (first v)
-              init     (second v)
-              new-init (dt-rewrite-field fieldset this-sym b init)
-              b2       (reduce conj b (dt-collect-syms target))]
-          (recur (next (next v)) b2 (conj (conj out target) new-init)))))))
-
-(defn- dt-rewrite-fn [fieldset this-sym bound form]
-  (let [h     (first form)
-        tail  (next form)
-        named (if (and tail (symbol? (first tail))) (first tail) nil)
-        rest1 (if named (next tail) tail)
-        b1    (if named (conj bound named) bound)
-        rw    (fn [params body]
-                (let [b2 (reduce conj b1 (dt-collect-syms params))]
-                  (apply list params
-                         (map (fn [x] (dt-rewrite-field fieldset this-sym b2 x)) body))))]
-    (if (and rest1 (vector? (first rest1)))
-      (apply list h (concat (if named (list named) (list)) (rw (first rest1) (next rest1))))
-      (apply list h (concat (if named (list named) (list))
-                            (map (fn [c] (rw (first c) (next c))) rest1))))))
-
-(def ^:private *deftype-method-ir-cache*
-  ;; Per-compile cache [tname mname arity] -> built+optimized IR fn, so a deftype
-  ;; method isn't run through the full optimize-fn pipeline twice (once for
-  ;; protocol-method-sigs/:needs-error?, once for lowering). Reset at the start of
-  ;; the orchestration let below.
-  (atom {}))
-
-(defn- build-method-ir-fn
-  "Build + optimize the IR fn for one deftype protocol-method impl form
-   (mname [this & args] body...): bare field refs become (. this field), the body
-   is built+optimized, and the receiver arg is seeded as [:dtype tname]. Cached
-   per compile so :needs-error? analysis and lowering share a single build."
-  [tname fieldset mform]
-  (let [ckey [tname (first mform) (count (second mform))]]
-    (or (get @*deftype-method-ir-cache* ckey)
-        (let [params    (second mform)
-              this-sym  (first params)
-              body      (drop 2 mform)
-              ;; Method params (receiver + args) shadow field names: seed the
-              ;; bound set with all of them so a param like `side` on a type with
-              ;; a `side` field stays the param, not (. this side).
-              bound0    (set (dt-collect-syms params))
-              rewritten (map (fn [b] (dt-rewrite-field fieldset this-sym bound0 b)) body)
-              defn-form (apply list 'defn (first mform) params (map expand-all rewritten))
-              ir-fn     (-> defn-form ir.build/build-fn optimize-fn)]
-          (swap! ir-fn assoc :arg-types [[:dtype tname]])
-          (swap! *deftype-method-ir-cache* assoc ckey ir-fn)
-          ir-fn))))
-
-(defn- protocol-method-sigs
-  "Join across all impls of every protocol method to a unified signature map
-   keyed by exported Go method name: {go-name {:needs-error? bool}}.
-   MVP: only :needs-error? is joined (OR). An impl is total when its built IR fn
-   needs no error (no try / only error-free calls), evaluated with
-   *force-needs-error* unbound so the body's real shape shows through."
-  [deftypes]
-  (reduce
-    (fn [acc dt]
-      (let [tname    (:name dt)
-            fieldset (set (:fields dt))]
-        (reduce
-          (fn [m mform]
-            (let [ir-fn (build-method-ir-fn tname fieldset mform)
-                  ne?   (binding [lower-go/*force-needs-error* nil]
-                          (lower-go/function-needs-error? ir-fn))
-                  gname (lower-go/go-export-name (first mform))
-                  prev  (get m gname)]
-              (assoc m gname {:needs-error? (or (:needs-error? prev) ne?)})))
-          acc
-          (filter (fn [x] (and (seq? x) (symbol? (first x)) (vector? (second x))))
-                  (:impls dt)))))
-    {}
-    deftypes))
-
-(defn- deftype-registries [deftypes]
-  (let [ctor-types (into {} (map (fn [dt] [(str "->" (:name dt)) (:name dt)]) deftypes))
-        pairs      (mapcat (fn [dt] (map (fn [fld] [(str fld) (:name dt)]) (:fields dt))) deftypes)
-        counts     (reduce (fn [m p] (assoc m (first p) (inc (get m (first p) 0)))) {} pairs)
-        field-owners (reduce (fn [m p]
-                               (if (= 1 (get counts (first p)))
-                                 (assoc m (first p) (second p))
-                                 m))
-                             {} pairs)
-        ctors      (into {} (map (fn [dt] [(str "->" (:name dt)) (lower-go/go-export-name (:name dt))]) deftypes))
-        field-types (reduce (fn [m dt]
-                              (let [tname  (:name dt)
-                                    flds   (:fields dt)
-                                    ftypes (:field-types dt)]
-                                (if ftypes
-                                  (loop [i 0 m m]
-                                    (if (< i (count flds))
-                                      (let [ft (nth ftypes i nil)]
-                                        (recur (inc i)
-                                               (if ft (assoc m [tname (str (nth flds i))] ft) m)))
-                                      m))
-                                  m)))
-                            {} deftypes)
-        ctor-field-types (into {} (keep (fn [dt]
-                                          (when (some some? (:field-types dt))
-                                            [(str "->" (:name dt)) (:field-types dt)]))
-                                        deftypes))]
-    {:ctor-types       ctor-types
-     :field-owners     field-owners
-     :ctors            ctors
-     :field-types      field-types
-     :ctor-field-types ctor-field-types}))
-
-(defn lower-deftype-methods
-  "Lower the protocol-method impls of a :deftype capture to native Go receiver
-   methods. For each (mname [this & args] body...): bare field refs become
-   (. this field), the body is built+optimized as an IR fn whose receiver arg
-   is seeded as [:dtype T], then lowered (ir.lower-go/lower-method) to a method
-   on *T. Returns {:status :lowered :decls [<method-decl> ...]}."
-  [decl]
-  (let [tname       (:name decl)
-        struct-name (lower-go/go-export-name tname)
-        recv-type   (str "*" struct-name)
-        fieldset    (set (:fields decl))
-        methods     (filter (fn [x] (and (seq? x) (symbol? (first x)) (vector? (second x))))
-                            (:impls decl))
-        ;; Each method's decl is followed by the closure structs of its own
-        ;; fn literals (:decls), as for a top-level fn.
-        decls       (vec (mapcat
-                           (fn [m]
-                             (let [ir-fn  (build-method-ir-fn tname fieldset m)
-                                   result (lower-go/lower-method ir-fn recv-type
-                                            (lower-go/go-export-name (first m)))]
-                               (into [(:decl result)] (:decls result))))
-                           methods))]
-    {:status :lowered :decls decls}))
 
 ;; --- end-to-end: form → IR → optimized IR → bytecode -----------------
 
@@ -635,7 +454,7 @@
 ;; production form-selection — so coverage measurement never drifts from what
 ;; the pipeline actually lowers. Requires the file's macros to be loaded first.
 
-(defn- unwrap-name [raw-name]
+(defn unwrap-name [raw-name]
   "Strip (with-meta sym {...}) wrapper from ^:private etc. metadata annotations.
    Returns the bare symbol (or raw-name unchanged)."
   (if (and (seq? raw-name) (= 'with-meta (first raw-name)))
@@ -651,7 +470,7 @@
        (let [m (nth raw-name 2)]
          (boolean (and (map? m) (get m k))))))
 
-(defn- private-name?
+(defn private-name?
   "True when a defn NAME position carries `^:private`. (`defn-` is detected
    separately via the form head, since it doesn't wrap the name.) Used to carry
    :private? onto the ir-fn so emission picks an unexported go-name."
@@ -781,8 +600,8 @@
 ;; value: :bytecode -> a CodeChunk; :go -> {:status :lowered :decl …}. This is
 ;; the single seam compile-form* dispatches through and the composite fans out.
 (def lowerings
-  {:bytecode (fn [ir-fn] (lower/lower ir-fn))
-   :go       (fn [ir-fn] (lower-go/lower ir-fn :bridge))
+  {:bytecode (fn [ir-fn] ((lazy-fn 'ir.lower 'lower) ir-fn))
+   :go       (fn [ir-fn] ((lazy-fn 'ir.lower-go 'lower) ir-fn :bridge))
    ;; :direct executes the indexed IR by index instead of lowering it to a
    ;; stack discipline. Its native value is a plain callable — the registry
    ;; is deliberately non-normalizing, so no adapter is needed here: a
@@ -797,7 +616,7 @@
 (defn lower-fn-all [ir-fn]
   (into {} (map (fn [[k s]] [k (s ir-fn)]) lowerings)))
 
-(defn- compile-form* [form]
+(defn compile-form* [form]
   "Drives (defn NAME [args] body...) through expand → build → optimize → lower.
    Body forms are macroexpanded; defn and the args vector are passed through
    intact so build-fn's structural reader still works.
@@ -907,7 +726,7 @@
           ;; it stays target-specific where it must be.
           (if go-target?
             ;; Wire lambda-lift: thread lifted siblings through compile pipeline
-            (let [{:keys [main lifted]} (ir.passes.lambda-lift/lambda-lift built)
+            (let [{:keys [main lifted]} ((lazy-fn 'ir.passes.lambda-lift 'lambda-lift) built)
                   ;; Every member of the lambda-lift template — the main AND its
                   ;; lifted siblings — carries its FULL result (:fn-name,
                   ;; :override-eligible?, :needs-error?, :go-name, :arity) so the
@@ -1068,1125 +887,40 @@
    chunk->fn's result."
   (binding [*target* :direct]
     (apply compile-form form caller-ns)))
-  ;; --- Go bootstrap generation -------------------------------------------
 
-(defn- go-name-for [name-sym]
-  "Convert a Lisp fn name to a valid Go identifier.
-   Hyphens become underscores, other special chars are replaced."
-  (let [s (str name-sym)]
-    ;; Replace hyphens with underscores
-    (apply str (map (fn [c] (if (= c \-) \_ c)) s))))
+;; --- Lazy Go AOT lowering facade (lives in ir.passes.go-pipeline) --------
 
-(defn- defn-key
-  "Returns [name-string arity-or-:multi] for a (defn ...) form. Used to
-   dedupe consecutive same-name same-arity defns (Lisp's last-write-wins
-   for var bindings; Go has no overloading, so emitting both would
-   produce a function-redeclaration error). Returns nil if the form
-   shape isn't recognised — those are left alone."
-  [form]
-  (when (and (seq? form) (>= (count form) 3))
-    (let [raw-name (nth form 1)
-          name-sym (unwrap-name raw-name)
-          name-str (str name-sym)
-          maybe-doc (nth form 2)
-          has-doc?  (string? maybe-doc)
-          args-or-arity (if has-doc?
-                          (if (>= (count form) 4) (nth form 3) nil)
-                          maybe-doc)]
-      (cond
-        (vector? args-or-arity) [name-str (count args-or-arity)]
-        ;; Before the (list? …) arm: a return-hinted vector is a list, but it
-        ;; is one arity, and calling it :multi would let a hinted defn dedupe
-        ;; against an unhinted same-name one of the same real arity (#598).
-        (ir.build/return-hinted-arity-vector? args-or-arity)
-        [name-str (count (ir.build/unwrap-arity-vector args-or-arity))]
-        (list? args-or-arity)   [name-str :multi]
-        :else                   nil))))
-
-(defn- collect-call-targets
-  "Walk form, return a set of symbol-name strings used in
-   call-head position. A symbol in head position of a list-form is
-   treated as a call target. We over-approximate: this includes locals,
-   special forms, macros — toposort-by only uses these to find graph
-   edges between known defn names, so spurious entries are harmless."
-  [form]
-  (let [acc (atom #{})]
-    (letfn [(visit [x]
-              (cond
-                (seq? x)
-                (let [head (first x)]
-                  (when (symbol? head)
-                    (swap! acc conj (str head)))
-                  (doseq [el (rest x)] (visit el)))
-                (vector? x)
-                (doseq [el x] (visit el))
-                (map? x)
-                (doseq [entry x]
-                  (visit (key entry))
-                  (visit (val entry)))
-                :else nil))]
-      (visit form))
-    @acc))
-
-(defn- forms-by-arity
-  "Group same-name forms by their [name arity] key, keeping only the
-   LAST occurrence per key (Lisp redefinition semantics). Returns a
-   map {[name arity] -> form}."
-  [forms]
-  (loop [remaining forms acc {}]
-    (if (empty? remaining)
-      acc
-      (let [form (first remaining)
-            k    (defn-key form)]
-        (recur (rest remaining)
-               (if k (assoc acc k form) acc))))))
-
-(defn- order-defn-forms
-  "Dedupe same-(name,arity) forms (last wins) and arrange in
-   dependencies-first topological order using graph/toposort-by.
-   Tiebreak among independently-ready nodes by lexical name asc, then
-   arity asc — so same-name arities cluster together and the overall
-   output is deterministic across runs. Returns a vector of forms.
-
-   Non-defn forms (anything `defn-key` doesn't recognise) and forms
-   that participate in a dependency cycle fall through to the end in
-   source order."
-  [forms]
-  (let [keyed     (forms-by-arity forms)
-        own-names (set (map first (keys keyed)))
-        ;; Sort keys deterministically: lex name asc, then arity asc
-        ;; (multi-arity placeholder :multi sorts after numbers).
-        cmp       (fn [[na aa] [nb ab]]
-                    (let [c (compare na nb)]
-                      (if (zero? c)
-                        (compare (str aa) (str ab))
-                        c)))
-        sorted-ks (vec (sort cmp (keys keyed)))
-        sorted-forms (mapv keyed sorted-ks)
-        deps-fn   (fn [form]
-                    (let [self-name (first (defn-key form))]
-                      ;; SORT the deps: collect-call-targets returns a hash-SET,
-                      ;; so filtering it yields hash-ordered (run-varying) deps.
-                      ;; toposort appends deps in iteration order (post-order),
-                      ;; so unsorted deps flip the emitted function order across
-                      ;; processes on acyclic namespaces. A stable dep order pairs
-                      ;; with graph/toposort's sorted DFS roots for full determinism.
-                      (vec (sort (filter (fn [n] (and (not= n self-name)
-                                                      (own-names n)))
-                                         (collect-call-targets form))))))
-        topo (g/toposort-by (fn [form] (first (defn-key form)))
-                            sorted-forms
-                            deps-fn)
-        ;; If the call graph has a cycle (mutual recursion), toposort
-        ;; returns nil — Go is fine with mutual recursion within a
-        ;; package, so fall back to the lex-sorted order.
-        ordered (or topo sorted-forms)
-        non-defn (vec (remove (fn [f] (some? (defn-key f))) forms))]
-    (into ordered non-defn)))
-
-  ;; --- gogen_ir override-registration emission (Part 1) ----------------
-  ;; Each lowered package emits a package-local `__gogen_wrap` helper plus
-  ;; an init() that calls rt.RegisterGoOverrides, clobbering the bytecode-
-  ;; produced Vars with NativeFn adapters that call the lowered Go fns. The
-  ;; resolver/eval drains these after each namespace loads. Untagged builds
-  ;; never import these packages, so none of this runs.
-  ;;
-  ;; All AST is built with gogen primitives (not string concat) so
-  ;; gogen/render owns formatting. Only single-arity, non-variadic lowered
-  ;; fns are registered — the strict fixed-arity wrapper can't represent an
-  ;; &-rest tail.
-
-(defn- box-return-expr [spec expr]
-  "Lift a typed return expression back to vm.Value with the matching vm
-   constructor. Mirrors lower_go.lg's box-as-value / boxable-return-specs; a
-   spec outside that set returns expr unchanged (the caller gates on
-   :override-boxable-return?, so that case shouldn't arise)."
-  (cond
-    (= spec "bool")    (gogen/call (gogen/field-sel (gogen/ident "vm") "Boolean") [expr])
-    (= spec "int64")   (gogen/call (gogen/field-sel (gogen/ident "vm") "Int") [expr])
-    (= spec "float64") (gogen/call (gogen/field-sel (gogen/ident "vm") "Float") [expr])
-    (= spec "string")  (gogen/call (gogen/field-sel (gogen/ident "vm") "String") [expr])
-    ;; vm.Char already implements vm.Value — usable as-is.
-    (= spec "vm.Char") expr
-    :else              expr))
-
-(defn- override-var-value [ns-name fn-name]
-  ;; The override's own var, deref'd: an arity error names the fn as the
-  ;; bytecode VM does, and the wrapper has no other handle on its NativeFn.
-  ;; Evaluated on the error path only.
-  (gogen/call (gogen/field-sel (gogen/ident "ec") "Deref")
-              [(gogen/call (gogen/field-sel (gogen/ident "rt") "LookupVar")
-                           [(gogen/string-lit ns-name) (gogen/string-lit fn-name)])]))
-
-(defn- override-wrapper-fn-lit [ns-name entry]
-  "Build the per-defn `func(args []vm.Value) (vm.Value, error)` adapter:
-   arity-check, then call the generated typed fn, supplying `, nil` when
-   the typed fn doesn't itself return an error.
-
-   When the lowered fn has a TYPED return (:override-boxable-return?, #554) the
-   result is boxed on the way out: `return vm.Int(Foo(ec, args[0])), nil`. That
-   case is always error-free — override-entries only admits a boxable return
-   when :needs-error? is false, because a body that can error carries its result
-   as vm.Value and so never presents a typed return in the first place."
-  (let [arity        (:arity entry)
-        go-name      (:go-name entry)
-        fn-name      (:fn-name entry)
-        needs-error? (:needs-error? entry)
-        args-id      (gogen/ident "args")
-        len-call     (gogen/call (gogen/ident "len") [args-id])
-        arity-mismatch
-        (gogen/return-stmt
-          [(gogen/field-sel (gogen/ident "vm") "NIL")
-           (gogen/call
-             (gogen/field-sel (gogen/ident "vm") "WrongArgCount")
-             [(override-var-value ns-name fn-name) len-call (gogen/int-lit arity)])])
-        len-check    (gogen/if-stmt
-                       nil
-                       (gogen/binary "!=" len-call (gogen/int-lit arity))
-                       [arity-mismatch]
-                       nil)
-        arg-exprs    (mapv (fn [i] (gogen/index args-id (gogen/int-lit i)))
-                           (range arity))
-        ;; Pass the wrapper's ExecContext as the lowered fn's first arg, so
-        ;; dynamic-var resolution inside the lowered body runs against the
-        ;; caller's context (matching the bytecode path) rather than the root.
-        inner-call   (gogen/call (gogen/ident go-name)
-                                 (into [(gogen/ident "ec")] arg-exprs))
-        boxed?       (:override-boxable-return? entry)
-        ret-spec     (:result-spec entry)
-        ret-stmt     (cond
-                       ;; Typed return (#554): box it. Error-free by
-                       ;; construction — see the docstring.
-                       boxed?       (gogen/return-stmt
-                                      [(box-return-expr ret-spec inner-call)
-                                       (gogen/ident "nil")])
-                       needs-error? (gogen/return-stmt [inner-call])
-                       :else        (gogen/return-stmt
-                                      [inner-call (gogen/ident "nil")]))]
-    (gogen/func-lit
-      [(gogen/param "ec" (gogen/type "*vm.ExecContext"))
-       (gogen/param "args" (gogen/type "[]vm.Value"))]
-      [(gogen/result (gogen/type "vm.Value"))
-       (gogen/result (gogen/type "error"))]
-      [len-check ret-stmt])))
-
-(defn- typed-override-wrapper-fn-lit [entry]
-  "The typed form of override-wrapper-fn-lit for a one-to-four parameter fn:
-   `func(ec *vm.ExecContext, a0 … vm.Value) (vm.Value, error)` applying the
-   lowered fn directly. The arity check lives in vm.NewTypedCtxNativeFn's
-   slice adapter, which reports a mismatch as the bytecode VM does, naming
-   the fn; __gogen_wrapN passes the fn's name through for that."
-  (let [arity        (:arity entry)
-        go-name      (:go-name entry)
-        needs-error? (:needs-error? entry)
-        arg-ids      (mapv (fn [i] (gogen/ident (str "a" i))) (range arity))
-        inner-call   (gogen/call (gogen/ident go-name)
-                                 (into [(gogen/ident "ec")] arg-ids))
-        boxed?       (:override-boxable-return? entry)
-        ret-spec     (:result-spec entry)
-        ret-stmt     (cond
-                       boxed?       (gogen/return-stmt
-                                      [(box-return-expr ret-spec inner-call)
-                                       (gogen/ident "nil")])
-                       needs-error? (gogen/return-stmt [inner-call])
-                       :else        (gogen/return-stmt
-                                      [inner-call (gogen/ident "nil")]))]
-    (gogen/func-lit
-      (into [(gogen/param "ec" (gogen/type "*vm.ExecContext"))]
-            (mapv (fn [i] (gogen/param (str "a" i) (gogen/type "vm.Value"))) (range arity)))
-      [(gogen/result (gogen/type "vm.Value"))
-       (gogen/result (gogen/type "error"))]
-      [ret-stmt])))
-
-(defn- multi-arity-override-wrapper-fn-lit [ns-name arities]
-  "Combined `func(ec, args []vm.Value) (vm.Value, error)` adapter for a
-   multi-arity fn: `switch len(args)` routes each arity to its per-arity helper
-   `<name>_<arity>(ec, args[0], …)`. Registered under the bare :fn-name (via
-   __gogen_wrap/NewCtxNativeFn) so the dynamic var path stays multi-arity AND is
-   context-aware — the caller's ec is threaded into each helper (a
-   MakeNativeMultiArity value can't, being built at package load with no ec).
-   Every arity is adaptable: uniform vm.Value, or a typed return this boxes
-   per-arm (#554)."
-  (let [fn-name  (:fn-name (first arities))
-        args-id  (gogen/ident "args")
-        len-call (gogen/call (gogen/ident "len") [args-id])
-        arm->case
-        (fn [r]
-          (let [arity        (:arity r)
-                go-name      (:go-name r)
-                needs-error? (:needs-error? r)
-                arg-exprs    (mapv (fn [i] (gogen/index args-id (gogen/int-lit i)))
-                                   (range arity))
-                inner-call   (gogen/call (gogen/ident go-name)
-                                         (into [(gogen/ident "ec")] arg-exprs))
-                ;; Each arm boxes independently: arities are admitted per-arm,
-                ;; so one may return vm.Value while another returns a typed
-                ;; primitive that needs lifting (#554).
-                ret-stmt     (cond
-                               (:override-boxable-return? r)
-                               (gogen/return-stmt
-                                 [(box-return-expr (:result-spec r) inner-call)
-                                  (gogen/ident "nil")])
-                               needs-error? (gogen/return-stmt [inner-call])
-                               :else (gogen/return-stmt
-                                       [inner-call (gogen/ident "nil")]))]
-            (gogen/case-clause [(gogen/int-lit arity)] [ret-stmt])))
-        cases    (mapv arm->case arities)
-        default  (gogen/case-clause nil
-                   [(gogen/return-stmt
-                      [(gogen/field-sel (gogen/ident "vm") "NIL")
-                       (gogen/call (gogen/field-sel (gogen/ident "vm") "NoArityVariant")
-                                   [(override-var-value ns-name fn-name) len-call])])])
-        sw       (gogen/switch-stmt nil len-call (conj cases default))]
-    (gogen/func-lit
-      [(gogen/param "ec" (gogen/type "*vm.ExecContext"))
-       (gogen/param "args" (gogen/type "[]vm.Value"))]
-      [(gogen/result (gogen/type "vm.Value"))
-       (gogen/result (gogen/type "error"))]
-      [sw])))
-
-(defn- override-helper-decl []
-  "Build the package-local `__gogen_wrap` helper:
-     func __gogen_wrap(fn func(ec *vm.ExecContext, args []vm.Value) (vm.Value, error)) vm.Value {
-       return vm.NewCtxNativeFn(\"\", fn)
-     }
-   The override is a context-aware native: ec.Invoke hands it the caller's
-   ExecContext, which the wrapper forwards into the lowered fn."
-  (let [wrap-call (gogen/call
-                    (gogen/field-sel (gogen/ident "vm") "NewCtxNativeFn")
-                    [(gogen/string-lit "") (gogen/ident "fn")])
-        ret       (gogen/return-stmt [wrap-call])]
-    (gogen/func-decl
-      "__gogen_wrap"
-      [(gogen/param "fn" (gogen/type "func(ec *vm.ExecContext, args []vm.Value) (vm.Value, error)"))]
-      [(gogen/result (gogen/type "vm.Value"))]
-      [ret])))
-
-(defn- typed-override-arity? [entry]
-  ;; A single-arity override of one to four parameters is a typed adapter
-  ;; (func(ec, a0 … vm.Value)), reached by ec.InvokeN with no argument
-  ;; slice. Other arities and the multi-arity len-switch keep the slice form.
-  (<= 1 (:arity entry) 4))
-
-(defn- typed-override-helper-decl [arity]
-  "Build `__gogen_wrapN` for one arity:
-     func __gogen_wrap2(name string, fn func(ec *vm.ExecContext, a0 vm.Value, a1 vm.Value) (vm.Value, error)) vm.Value {
-       return vm.NewTypedCtxNativeFn(name, fn)
-     }
-   name is the defn's name, which the adapter's arity error prints."
-  (let [params (clojure.string/join ", " (map (fn [i] (str "a" i " vm.Value")) (range arity)))
-        fn-t   (str "func(ec *vm.ExecContext, " params ") (vm.Value, error)")]
-    (gogen/func-decl
-      (str "__gogen_wrap" arity)
-      [(gogen/param "name" (gogen/type "string"))
-       (gogen/param "fn" (gogen/type fn-t))]
-      [(gogen/result (gogen/type "vm.Value"))]
-      [(gogen/return-stmt
-         [(gogen/call (gogen/field-sel (gogen/ident "vm") "NewTypedCtxNativeFn")
-                      [(gogen/ident "name") (gogen/ident "fn")])])])))
-
-(defn- override-init-decl [ns-name entries multi-groups]
-  "Build the package's init() that calls rt.RegisterGoOverrides with a
-   map[string]vm.Value literal of __gogen_wrap-wrapped adapters. `entries` are
-   single-arity results (one fixed-arity wrapper each); `multi-groups` are
-   [fn-name (sorted-by-arity results)] pairs (one len-switch adapter each)."
-  (let [single-kvs (mapv (fn [e]
-                           (gogen/kv-expr
-                             (gogen/string-lit (:fn-name e))
-                             (if (typed-override-arity? e)
-                               (gogen/call (gogen/ident (str "__gogen_wrap" (:arity e)))
-                                           [(gogen/string-lit (:fn-name e))
-                                            (typed-override-wrapper-fn-lit e)])
-                               (gogen/call (gogen/ident "__gogen_wrap")
-                                           [(override-wrapper-fn-lit ns-name e)]))))
-                         entries)
-        multi-kvs  (mapv (fn [[nm arities]]
-                           (gogen/kv-expr
-                             (gogen/string-lit nm)
-                             (gogen/call (gogen/ident "__gogen_wrap")
-                                         [(multi-arity-override-wrapper-fn-lit ns-name arities)])))
-                         multi-groups)
-        kv-pairs (into single-kvs multi-kvs)
-        map-lit  (gogen/composite-lit-multi
-                   (gogen/type "map[string]vm.Value")
-                   kv-pairs)
-        register-call (gogen/call
-                        (gogen/field-sel (gogen/ident "rt") "RegisterGoOverrides")
-                        [(gogen/string-lit ns-name) map-lit])]
-    (gogen/func-decl
-      "init" [] []
-      [(gogen/expr-stmt register-call)])))
-
-(defn- native-multifn-init-decl [ns-name names]
-  "Build an init() that registers this ns's native-baked multimethods via
-   rt.RegisterNativeMultiFns(\"ns\", []string{...}). The runtime freezes them
-   as the native dispatch baseline once the ns finishes loading, so the
-   generated type-switch guard (rt.MultiFnNativeFrozen) can detect a later
-   defmethod and fall back to runtime dispatch."
-  (let [slice-lit (gogen/composite-lit
-                    (gogen/type "[]string")
-                    (mapv gogen/string-lit names))
-        register  (gogen/call
-                    (gogen/field-sel (gogen/ident "rt") "RegisterNativeMultiFns")
-                    [(gogen/string-lit ns-name) slice-lit])]
-    (gogen/func-decl
-      "init" [] []
-      [(gogen/expr-stmt register)])))
-
-(defn- override-entries [valid-results]
-  "Lowered results eligible for SINGLE-arity override registration: single-arity
-   fns (carry :fn-name) whose Go signature is uniformly vm.Value, so the
-   fixed-arity wrapper adapts them without boxing/unboxing — plus (#554) those
-   whose params are uniform but whose RETURN is a boxable primitive, where the
-   wrapper boxes the result on the way out. Typed-PARAM and variadic fns are
-   still excluded and stay on bytecode: unboxing an arg needs a proof about the
-   runtime value that a dynamic override boundary doesn't have.
-   Multi-arity arities (:multi-arity?) are EXCLUDED here — they'd each register a
-   colliding single-arity wrapper under the same bare :fn-name; the whole fn gets
-   one multi-arity override adapter instead (multi-arity-override-groups)."
-  (filterv (fn [r] (and (:fn-name r)
-                        (or (:override-eligible? r)
-                            (and (:override-boxable-return? r)
-                                 (not (:needs-error? r))))
-                        (not (:multi-arity? r))))
-           valid-results))
-
-(defn- multi-arity-override-groups [valid-results]
-  "Group the multi-arity per-arity results by bare :fn-name for ONE combined
-   override adapter each. Only emit the override when EVERY arity is
-   adaptable — uniform vm.Value, or (#554) uniform vm.Value params with a
-   boxable typed return, which the wrapper lifts per-arm. A typed-PARAM arity
-   still disqualifies the whole fn: it can't be called with boxed args[i] from
-   the dynamic dispatch adapter. In that case the fn's dynamic (var) path stays
-   on bytecode; the per-arity STATIC direct calls still go native
-   (registry-entry-from-result gates on the broader :direct-callable?, coercing
-   typed args at the call site). Returns a sorted vec of
-   [fn-name (sorted-by-arity results)] pairs for deterministic emission."
-  (let [by-name (reduce (fn [m r]
-                          (if (:multi-arity? r)
-                            (update m (:fn-name r) (fnil conj []) r)
-                            m))
-                        {} valid-results)
-        adaptable? (fn [r] (or (:override-eligible? r)
-                               (and (:override-boxable-return? r)
-                                    (not (:needs-error? r)))))]
-    (vec
-      (keep (fn [nm]
-              (let [arities (sort-by :arity (get by-name nm))]
-                (when (every? adaptable? arities)
-                  [nm arities])))
-            (sort (keys by-name))))))
-
-  ;; Extra decls reference rt + vm; attach the imports explicitly so a
-  ;; package whose lowered fns happen to need none still compiles.
-(def ^:private override-decl-imports
-  [{:path "github.com/nooga/let-go/pkg/rt" :alias "rt"}
-   {:path "github.com/nooga/let-go/pkg/vm" :alias "vm"}])
-
-;; EPIC-012 / ITER-0025 (cross-package direct calls). When true, lower-ns-to-go
-;; emits an exported thin wrapper `func LG_<go>(ec, …) <ret> { return <go>(ec, …) }`
-;; for each direct-callable lowered fn, so it is reachable from another Go
-;; package. DEFAULT false: the committed lowered tree stays byte-identical until
-;; the whole-program collector (registering cross-package entries that actually
-;; emit `core.LG_<go>(…)` calls) is wired — keeping the bootstrap codegen green
-;; at every step. Flipped on by the collector (and by the T3 unit test).
 (def ^:dynamic *emit-exported-wrappers* false)
-
-;; The whole-program cross-package registry, bound by lower-all-ns-to-go: a flat
-;; {[internal-ns name arity] -> {:go-pkg <import-path> :go-name "LG_<go>" …}} of
-;; every OTHER lowered package's direct-callable exports. Merged into the per-ns
-;; `reg` like native-reg (stable, never shrunk by the per-ns fixpoint) so a call
-;; into another lowered package resolves to `pkg.LG_<go>(ec, …)`. Default {} ⇒
-;; lower-ns-to-go behaves exactly as before (no cross-package entries).
 (def ^:dynamic *cross-pkg-registry* {})
-
-;; Set of [defining-ns-internal-sym fn-name-str] that ARE referenced
-;; cross-package (from the collector's union of @*cross-ns-vars-used*).
-;; lower-ns-to-go emits an exported wrapper ONLY for a fn in this set — so we
-;; export exactly the fns some other package calls, never dead wrappers.
-;;   :all (default) ⇒ emit a wrapper for EVERY direct-callable fn (the manual /
-;;     single-ns convenience: `(binding [*emit-exported-wrappers* true] …)` with
-;;     no collected target set).
-;;   a concrete set ⇒ emit wrappers for exactly its members; an EMPTY set ⇒ none.
-;; lower-all-ns-to-go always binds the concrete `targets` set, so a whole-program
-;; build with no cross-package references emits no wrappers (no dead exported API)
-;; rather than exporting everything.
 (def ^:dynamic *wrapper-target-names* :all)
 
-(defn- exported-wrapper-decl [result]
-  "Exported thin forwarding wrapper for a direct-callable lowered fn, so it is
-   callable from another Go package without renaming the unexported fn (which
-   would perturb byte-stable intra-package call sites). Name is `LG_<go-name>`:
-   the munged go-name is already a valid+unique Go identifier, and the `LG_`
-   prefix makes it exported (capital L) and valid even for go-names starting
-   with `_` (e.g. `_dt_collect_syms` -> `LG__dt_collect_syms`). Signature mirrors
-   the lowered fn exactly (param-specs/result-spec/needs-error?), forwarding ec +
-   args positionally — so emit-typed-direct-call's `pkg.LG_<go>(ec, coerced…)`
-   typechecks identically to a same-package direct call."
-  (let [go-name      (:go-name result)
-        exp-name     (str "LG_" go-name)
-        arity        (:arity result)
-        param-specs  (vec (:param-specs result))
-        result-spec  (:result-spec result)
-        needs-error? (:needs-error? result)
-        params  (into [(gogen/param "ec" (gogen/type "*vm.ExecContext"))]
-                      (mapv (fn [i] (gogen/param (str "arg" i)
-                                      (gogen/type (nth param-specs i "vm.Value"))))
-                            (range arity)))
-        results (if needs-error?
-                  [(gogen/result (gogen/type result-spec)) (gogen/result (gogen/type "error"))]
-                  [(gogen/result (gogen/type result-spec))])
-        arg-ids (mapv (fn [i] (gogen/ident (str "arg" i))) (range arity))
-        call    (gogen/call (gogen/ident go-name) (into [(gogen/ident "ec")] arg-ids))]
-    (gogen/func-decl exp-name params results [(gogen/return-stmt [call])])))
-
-(defn- lower-defn-forms
-  "Lower each defn form via the Go pipeline; return the vector of result maps.
-   Independent of *lowered-registry* — the caller binds it for pass 2."
+(defn lower-defn-forms
+  "Lower each defn form via the Go pipeline; return the vector of result maps."
   [defn-forms]
-  (loop [remaining defn-forms out []]
-    (if (empty? remaining)
-      out
-      (let [form (first remaining)
-            result (try
-                     (binding [*target* :go]
-                       (compile-form* form))
-                     (catch e
-                       (println (str "WARNING: lowering failed for "
-                                     (pr-str (try (second form) (catch _ form)))
-                                     ": " e))
-                       nil))]
-        (cond
-          (nil? result)
-          (recur (rest remaining) out)
-          (= :lowered (:status result))
-          (recur (rest remaining) (conj out result))
-          (= :multi-fn-template (:kind result))
-          ;; Flatten multi-arity templates into individual per-arity results.
-          ;; Carry each arity's FULL result (compile-form* stashed it under
-          ;; :result) so it registers as a per-arity direct-callable
-          ;; [ns name arity] -> name_arity entry exactly like a single-arity fn
-          ;; (registry-entry-from-result keys on the bare :fn-name + :arity and
-          ;; calls the suffixed :go-name). Tag :multi-arity? so the SINGLE-arity
-          ;; override path skips it — the whole fn instead gets ONE multi-arity
-          ;; override adapter (see override-init-decl), avoiding N colliding
-          ;; bare-name override map entries. Older templates without :result
-          ;; (defensive) fall back to the decl-only shape.
-          (let [flat (reduce (fn [acc entry]
-                               (cond
-                                 ;; Lambda-lifted sibling: a single-arity native
-                                 ;; fn. Carry its full result so override-entries
-                                 ;; registers its var, but do NOT tag :multi-arity?
-                                 ;; (it is not a multi-arity arm).
-                                 (:lifted? entry)
-                                 (conj acc (:result entry))
-                                 (:result entry)
-                                 (conj acc (assoc (:result entry) :multi-arity? true))
-                                 (:fn entry)
-                                 (conj acc {:status :lowered :decl (:fn entry) :imports []})
-                                 :else
-                                 ;; A fallen-back arity has neither :result
-                                 ;; nor :fn; warn like the single-arity
-                                 ;; branch below instead of dropping it with
-                                 ;; no trace.
-                                 (do
-                                   (println (str "WARNING: not lowered ("
-                                                 (pr-str (:status entry))
-                                                 ") for arity of "
-                                                 (pr-str (try (second form)
-                                                              (catch _ form)))
-                                                 (if (:reason entry)
-                                                   (str ": " (:reason entry))
-                                                   "")))
-                                   acc)))
-                             []
-                             (:fns result))]
-            (recur (rest remaining) (into out flat)))
-          :else
-          (do
-            ;; A non-:lowered single result (e.g. {:status :fallback :reason …})
-            ;; carries no decl — warn rather than silently drop it, so a form
-            ;; that failed to lower stays visible instead of vanishing from the
-            ;; generated package with no trace.
-            (println (str "WARNING: not lowered ("
-                          (pr-str (or (:status result) (:kind result)))
-                          ") for "
-                          (pr-str (try (second form) (catch _ form)))
-                          (if (:reason result) (str ": " (:reason result)) "")))
-            (recur (rest remaining) out)))))))
+  ((lazy-fn 'ir.passes.go-pipeline 'lower-defn-forms) defn-forms))
 
-(defn- single-arity-defn-form? [form]
-  "True for (defn name [params...] body...) — the shape inline can splice.
-   A return-hinted `^long [params...]` counts: it reads as a with-meta list
-   but is still one arity, and excluding it left hinted fns permanently
-   un-spliceable (#598)."
-  (and (seq? form)
-       (= 'defn (first form))
-       (symbol? (second form))
-       (let [a (nth form 2 nil)]
-         (or (vector? a)
-             (ir.build/return-hinted-arity-vector? a)))))
+(defn lower-deftype-methods
+  "Lower the protocol-method impls of a :deftype capture to native Go receiver methods."
+  [decl]
+  ((lazy-fn 'ir.passes.go-pipeline 'lower-deftype-methods) decl))
 
-(defn- build-inline-registry
-  "Build the per-namespace inline callee registry: each single-arity defn in
-   `forms` mapped (both bare and ns-qualified symbol) to its built IR Function,
-   so a same-ns call resolves and its body can be spliced. Bodies are expanded
-   the same way compile-form* expands them, so macros (and/or/…) match. Must be
-   called with *ns* bound to the target namespace."
-  [ns-name forms]
-  (reduce
-    (fn [m form]
-      (if (single-arity-defn-form? form)
-        (let [nm       (second form)
-              args     (nth form 2)
-              body     (drop 3 form)
-              expanded (apply list 'defn nm args (map expand-all body))
-              built    (try (ir.build/build-fn expanded) (catch _e nil))]
-          (if built
-            (assoc m (symbol (str ns-name "/" nm)) built nm built)
-            m))
-        m))
-    {} forms))
-
-(defn- declaration-form? [form]
-  (and (seq? form)
-       (contains? #{'defprotocol 'deftype 'defmulti 'defmethod} (first form))))
-
-(defn lower-ns-to-go-result [pkg-name ns-name forms]
+(defn lower-ns-to-go-result
   "Process a namespace's forms through the Go-lowering pipeline and return
-   structured metadata alongside the rendered Go source:
+   structured metadata alongside the rendered Go source."
+  [pkg-name ns-name forms]
+  ((lazy-fn 'ir.passes.go-pipeline 'lower-ns-to-go-result) pkg-name ns-name forms))
 
-     {:source string
-      :ns     string
-      :pkg    string
-      :fns    [{:fn-name :go-name :arity :needs-error?
-                :param-specs :param-types :result-spec} …]}
-
-   :fns lists every successfully lowered top-level fn (those that emitted a
-   :decl), keyed by the SOURCE name (:fn-name) with the actual
-   collision-resolved Go identifier in :go-name. Callers that only need the
-   rendered source should keep using lower-ns-to-go.
-
-   pkg-name is the Go package name string, ns-name is the namespace symbol
-   (for *ns* binding), and forms is a vector of raw top-level forms:
-   (defn ...) plus optional (defprotocol ...) / (deftype ...) declaration
-   forms. Declaration forms are emitted as a native Go interface /
-   struct+constructor / receiver methods, and the deftype constructor +
-   protocol-method registries are bound so the namespace's own functions
-   devirtualize constructor calls and protocol dispatch."
-  ;; Determinism: the Go-lowering path encodes inferred types into the
-  ;; rendered source, so typeinfer MUST run to fixpoint here — a wall-clock
-  ;; budget would yield a partial, time-dependent result (non-deterministic
-  ;; tree, and :bottom-heavy partials that drop forms → undefined: builds).
-  ;; The monotone lattice has finite height, so unbounded execution always
-  ;; terminates; it's just slower than the interactive/bytecode default.
-  (let [decl-forms  (filterv declaration-form? forms)
-        defn-forms0 (filterv (complement declaration-form?) forms)
-        ;; Capture each declaration form ({:decl-kind … :name … …}).
-        captures    (mapv (fn [form] (binding [*target* :go] (compile-form* form))) decl-forms)
-        protocols   (filterv (fn [c] (= :defprotocol (:decl-kind c))) captures)
-        deftypes    (filterv (fn [c] (= :deftype (:decl-kind c))) captures)
-        ;; Multimethod captures. Methods are grouped by multifn name preserving
-        ;; SOURCE ORDER (the switch arms are emitted in this order → deterministic).
-        defmulti-caps  (filterv (fn [c] (= :defmulti (:decl-kind c))) captures)
-        defmethod-caps (filterv (fn [c] (= :defmethod (:decl-kind c))) captures)
-        methods-by-mm  (reduce (fn [m c]
-                                 (update m (str (:name c)) (fnil conj []) c))
-                               {} defmethod-caps)
-        ;; Registries built from THIS namespace's captures, bound below so the
-        ;; namespace's own defns type ctor results as [:dtype T] (typeinfer),
-        ;; lower (->T …) to the native _T(…) constructor, and devirtualize
-        ;; protocol-method calls on a known-concrete receiver to recv.M().
-        protocol-method-set (into #{} (mapcat (fn [p] (map (fn [m] (str (first m))) (:methods p))) protocols))
-        dt-reg      (deftype-registries deftypes)
-        ctor-types  (:ctor-types dt-reg)
-        ;; Declared return types for this namespace's own defns, so a call to a
-        ;; hinted sibling (self-recursion included) types from the declaration
-        ;; instead of collapsing to :unknown (#599).
-        ret-types   (into {} (keep (fn [form]
-                                     (when (and (seq? form)
-                                                (contains? #{'defn 'defn-} (first form))
-                                                (symbol? (nth form 1 nil)))
-                                       (when-let [t (ir.build/declared-return-type form)]
-                                         [(str (unwrap-name (nth form 1))) t])))
-                                   defn-forms0))
-        field-owners (:field-owners dt-reg)
-        ctors        (:ctors dt-reg)
-        field-types  (:field-types dt-reg)
-        ctor-field-types (:ctor-field-types dt-reg)
-        vm-import   {:path "github.com/nooga/let-go/pkg/vm" :alias "vm"}
-        rt-import   {:path "github.com/nooga/let-go/pkg/rt" :alias "rt"}
-        _cache-rst  (reset! *deftype-method-ir-cache* {})]
-    (binding [*ns* (the-ns ns-name)
-              ir.passes.inline/*inline-registry* (if ir.passes.inline/*enable-inline*
-                                                   (binding [*ns* (the-ns ns-name)]
-                                                     (build-inline-registry ns-name defn-forms0))
-                                                   {})
-              ir.passes.typeinfer/*typeinfer-max-drains* nil
-              ir.passes.typeinfer/*deftype-ctor-types* (when (seq ctor-types) ctor-types)
-              ir.passes.typeinfer/*deftype-field-types* (when (seq field-types) field-types)
-              ir.passes.typeinfer/*declared-return-types* (when (seq ret-types) ret-types)
-              ir.passes.infer-arg-types/*deftype-field-owners* (when (seq field-owners) field-owners)
-              lower-go/*deftype-ctors* (when (seq ctors) ctors)
-              lower-go/*deftype-ctor-field-types* (when (seq ctor-field-types) ctor-field-types)
-              lower-go/*protocol-methods* (when (seq protocol-method-set) protocol-method-set)
-              ;; Resolve non-injective PascalCase export collisions deterministically;
-              ;; the identical pure map is bound in collect-ns-exports (registry side).
-              lower-go/*export-name-overrides* (lower-go/build-export-name-map forms)
-              lower-go/*private-name-overrides* (lower-go/build-private-name-map forms)
-              lower-go/*protocol-method-sigs* (let [s (protocol-method-sigs deftypes)]
-                                                (when (seq s) s))]
-      (let [;; Native decls for captured protocols (interface) and deftypes
-            ;; (struct + constructor + receiver methods). The interface/struct
-            ;; reference vm.* (vm import); receiver method bodies also call rt.*
-            ;; arithmetic/dispatch helpers (rt import).
-            protocol-decls (mapv (fn [p]
-                                   {:decl (:decl (lower-go/lower-defprotocol p))
-                                    :imports [vm-import]})
-                                 protocols)
-            deftype-decls  (vec (mapcat
-                                  (fn [dt]
-                                    (let [s (lower-go/lower-deftype-struct dt)
-                                          m (lower-deftype-methods dt)]
-                                      (into (mapv (fn [d] {:decl d :imports [vm-import]}) (:decls s))
-                                            (mapv (fn [d] {:decl d :imports [vm-import rt-import]}) (:decls m)))))
-                                  deftypes))
-            ;; Native multimethod lowering. For each defmulti whose dispatch fn is
-            ;; a recognized (fn [x] (type x)) shape, try to map each method's
-            ;; dispatch-val to a Go type AND lower its body to a package-level Go
-            ;; fn (_mm_*). A method counts as a native arm only if BOTH succeed;
-            ;; a multifn with >=1 native arm becomes a :type dispatcher (the rest
-            ;; — and all other Go representations — route through the runtime
-            ;; vm.MultiFn default arm). Method bodies are lowered HERE, with
-            ;; *defmulti-dispatchers* still unbound, so a body that recursively
-            ;; calls the multifn uses the trampoline (no dangling self-reference
-            ;; before the decls exist). Source order is preserved → deterministic.
-            defmulti-lowered
-            (mapv
-              (fn [dm]
-                (let [mm-name (str (:name dm))
-                      di      (lower-go/recognize-type-dispatch-fn (:dispatch-fn dm))
-                      methods (get methods-by-mm mm-name [])]
-                  (if (nil? di)
-                    ;; Not the (type x) shape → value/unknown dispatch. Register a
-                    ;; MINIMAL entry (just :dispatch-type) so the multifn is VISIBLE
-                    ;; to the coverage tooling (ITER-0012) and trampolines BY TAG
-                    ;; rather than by omission. No :home-ns/:dispatch-arg-index/:arms:
-                    ;; defmulti-call-stmts' (= :type …) guard rejects it before any of
-                    ;; those are read, so emission is byte-identical AND we avoid the
-                    ;; (resolve …) call here (keeps the registry deterministic).
-                    {:name  mm-name
-                     :entry {:dispatch-type (lower-go/classify-dispatch (:dispatch-fn dm))}
-                     :decls []}
-                    (let [arm+decl
-                          (vec (keep-indexed
-                                 (fn [i meth]
-                                   (let [gt (lower-go/dispatch-val-to-go-type (:dispatch-val meth))]
-                                     (when gt
-                                       (let [go-name (lower-go/defmulti-method-go-name mm-name i)
-                                             fn-form (apply list 'defn (symbol go-name) (:fn-tail meth))
-                                             result  (try (binding [*target* :go] (compile-form* fn-form))
-                                                          (catch _e nil))]
-                                         ;; Native arm only if the method lowered to the UNIFORM
-                                         ;; vm.Value ABI (all params + result vm.Value) — then the
-                                         ;; call site passes boxed args + reads a vm.Value result
-                                         ;; with no coercion. Typed-specialized methods (int/bool/…)
-                                         ;; drop their arm and route through the runtime default.
-                                         (when (and result
-                                                    (= :lowered (:status result))
-                                                    (= "vm.Value" (:result-spec result))
-                                                    (every? (fn [s] (= "vm.Value" s)) (:param-specs result)))
-                                           {:arm  {:go-case-type gt
-                                                   :go-fn-name   (:go-name result)
-                                                   :param-count  (count (first (:fn-tail meth)))
-                                                   :needs-error? (:needs-error? result)}
-                                            :decl {:decl (:decl result)
-                                                   :decls (:decls result)
-                                                   :imports (or (:imports result) [vm-import rt-import])}})))))
-                                 methods))
-                          ;; Runtime multimethod semantics are last-write-wins
-                          ;; by dispatch value: a later (defmethod mm dv …)
-                          ;; replaces the earlier method in the MultiFn map. For
-                          ;; the native :type switch each :go-case-type IS that
-                          ;; dispatch value's Go representation, so two
-                          ;; (defmethod mm (type []) …) would otherwise emit
-                          ;; duplicate `case vm.ArrayVector:` clauses — invalid
-                          ;; Go, and semantically wrong (an older arm could win,
-                          ;; or a stale-arity arm survive the call-site
-                          ;; :param-count filter while the runtime would use the
-                          ;; latest method). Collapse to the LAST arm+decl per
-                          ;; :go-case-type, kept at its last source position so
-                          ;; native dispatch matches runtime last-wins. No
-                          ;; duplicates → identical to source order, no churn.
-                          collapsed (let [last-ix (reduce (fn [m [i x]]
-                                                            (assoc m (:go-case-type (:arm x)) i))
-                                                          {} (map-indexed vector arm+decl))]
-                                      (mapv second
-                                            (filterv (fn [[i x]]
-                                                       (= i (get last-ix (:go-case-type (:arm x)))))
-                                                     (map-indexed vector arm+decl))))
-                          arms  (mapv :arm collapsed)
-                          decls (mapv :decl collapsed)]
-                      (if (seq arms)
-                        {:name  mm-name
-                         ;; :home-ns is the multifn var's namespace, resolved the
-                         ;; SAME way a call site resolves it (both go through the
-                         ;; var → identical ns string), so defmulti-call-stmts can
-                         ;; match same-ns calls robustly regardless of the
-                         ;; ns-name/canonical-name duality (e.g. core vs the
-                         ;; lookup symbol passed to lower-ns-to-go).
-                         :entry {:dispatch-type :type
-                                 :dispatch-arg-index di
-                                 :home-ns (let [v (try (resolve (symbol mm-name)) (catch _e nil))]
-                                            (when v (namespace (symbol v))))
-                                 :arms arms}
-                         :decls decls}
-                        ;; Type-dispatch SHAPE but no method mapped to a Go type →
-                        ;; no native arms. Still register it (tag :type, no :arms) so
-                        ;; it is visible to coverage tooling; the empty :arms means
-                        ;; defmulti-call-stmts trampolines (byte-identical to the
-                        ;; prior omission).
-                        {:name  mm-name
-                         :entry {:dispatch-type :type}
-                         :decls []})))))
-              defmulti-caps)
-            defmulti-registry (into {} (keep (fn [x] (when (:entry x) [(:name x) (:entry x)]))
-                                             defmulti-lowered))
-            defmulti-decls    (vec (mapcat :decls defmulti-lowered))
-            type-decls (into (into protocol-decls deftype-decls) defmulti-decls)
-            defn-forms (order-defn-forms defn-forms0)
-            ;; Pass 1 discovers lowered single-arity vm.Value-uniform siblings
-            ;; (:override-eligible?) — the intra-ns calls slice 1 can lift.
-            pass1 (lower-defn-forms defn-forms)
-            sibling-registry (reduce (fn [m r]
-                                       (merge m (lower-go/registry-entry-from-result r ns-name pkg-name)))
-                                     {} pass1)
-            ;; Native modules (e.g. clojure.core/seq -> corefns.Seq) registered
-            ;; via (rt/native-modules) seed the registry too, so cross-ns calls
-            ;; into native Go fns lower to direct pkg.Fn(...) calls instead of
-            ;; rt.CachedVarFn trampolines. Native entries are STABLE across the
-            ;; pass-2 fixpoint (they name external Go fns that always exist), so
-            ;; they are merged in fresh each iteration rather than subjected to
-            ;; the sibling-shrinking select-keys below — which would otherwise
-            ;; strip them (a native never emits a local :decl) and silently
-            ;; revert native calls to trampolines in the converged result. A
-            ;; lowered sibling that redefines a core fn shadows the native.
-            native-reg (lower-go/native-registry (rt/native-modules))
-            ;; Accumulates the Go import paths of native modules actually
-            ;; direct-called in this ns (filled by lookup-direct-callable), so
-            ;; the emitted file imports e.g. corefns for `corefns.Seq(...)`.
-            native-imports (atom #{})
-            ;; Pass 2 re-lowers with the registry visible so intra-ns and
-            ;; cross-ns native calls lower to direct Go calls. The cross-ns atom
-            ;; records trampoline-reaching load-var callees for memoized
-            ;; cached-*vm.Var resolution.
-            ;;
-            ;; Dangling-call hazard: a fn registered from pass 1 can take a
-            ;; different (registry-visible) path in pass 2 and BAIL (no :decl),
-            ;; yet its callers still emit a *direct* Go call to it — a reference
-            ;; to an undefined function. Whether this happens is nondeterministic
-            ;; (depends on per-pass typeinfer/gensym state), which is why a fresh
-            ;; `make check-generated` intermittently fails to compile the lowered
-            ;; tree. Fix: iterate to a fixpoint where the registry holds ONLY fns
-            ;; that actually emit a decl in that pass. reg' = reg ∩ emitted ⊆ reg,
-            ;; so the registry is monotonically shrinking and this terminates;
-            ;; worst case it empties and every intra-ns call falls back to the
-            ;; always-compilable trampoline. A fresh cross-ns atom is used per
-            ;; pass; the converged pass's atom is the one we keep.
-            emitted-registry (fn [res]
-                               (reduce (fn [m r]
-                                         (if (some? (:decl r))
-                                           (merge m (lower-go/registry-entry-from-result r ns-name pkg-name))
-                                           m))
-                                       {} res))
-            pass2 (let [cap (+ 2 (count sibling-registry))]
-                    ;; sib-reg shrinks to a fixpoint (dangling-call hazard);
-                    ;; native-reg is always merged on top and never shrinks.
-                    (loop [sib-reg sibling-registry guard 0]
-                      (let [cross (atom {})
-                            ;; Constant collection literals hoisted by this
-                            ;; pass; fresh per pass like cross, so only the
-                            ;; converged pass's constants are emitted.
-                            consts (atom {})
-                            ;; *cross-pkg-registry* (other lowered packages'
-                            ;; exports) is merged like native-reg — stable, never
-                            ;; shrunk — BELOW sib-reg so this ns's own siblings
-                            ;; (bare intra-pkg calls) shadow their cross-pkg form.
-                            reg (merge native-reg *cross-pkg-registry* sib-reg)
-                            res (binding [lower-go/*lowered-registry* reg
-                                          lower-go/*native-imports-used* native-imports
-                                          lower-go/*cross-ns-vars-used* cross
-                                          lower-go/*hoisted-consts* consts
-                                          lower-go/*defmulti-dispatchers* (when (seq defmulti-registry)
-                                                                            defmulti-registry)]
-                                  (lower-defn-forms defn-forms))
-                            sib-reg' (select-keys sib-reg (keys (emitted-registry res)))]
-                        (if (or (= sib-reg' sib-reg) (>= guard cap))
-                          {:results res :cross cross :consts consts}
-                          (recur sib-reg' (inc guard))))))
-            cross-ns-vars (:cross pass2)
-            hoisted-consts (:consts pass2)
-            results (:results pass2)
-            ;; Filter out results with nil decls (failures that slipped through).
-            valid-results (filterv (fn [r] (some? (:decl r))) results)
-            ;; gogen_ir: append a __gogen_wrap helper + init() that
-            ;; registers Go-native overrides for the eligible lowered fns.
-            reg-entries (override-entries valid-results)
-            multi-groups (multi-arity-override-groups valid-results)
-            override-imports override-decl-imports
-            extra-decls (if (or (seq reg-entries) (seq multi-groups))
-                          (-> [{:decl (override-helper-decl)
-                                :imports override-imports}]
-                              ;; One __gogen_wrapN per typed arity in use,
-                              ;; ascending, so the file is deterministic.
-                              (into (mapv (fn [n] {:decl (typed-override-helper-decl n)
-                                                   :imports override-imports})
-                                          (sort (distinct (map :arity (filter typed-override-arity? reg-entries))))))
-                              (conj {:decl (override-init-decl (str ns-name) reg-entries multi-groups)
-                                     :imports override-imports}))
-                          [])
-            ;; Native-baked multimethods (a :type dispatcher with >=1 arm) must
-            ;; be frozen at ns-load so the generated MultiFnNativeFrozen guard
-            ;; can detect later defmethods. Register them via their own init().
-            native-mm-names (sort (keep (fn [[nm entry]]
-                                          (when (and (= :type (:dispatch-type entry))
-                                                     (seq (:arms entry)))
-                                            nm))
-                                        defmulti-registry))
-            extra-decls (if (seq native-mm-names)
-                          (conj extra-decls
-                                {:decl (native-multifn-init-decl (str ns-name) native-mm-names)
-                                 :imports override-decl-imports})
-                          extra-decls)
-            ;; Package-level cached *vm.Var decls + lazy accessors for the
-            ;; recorded cross-ns callees (deterministic, sorted by base name).
-            cached-var-decls (into (lower-go/cross-ns-var-decls @cross-ns-vars)
-                                   (lower-go/hoisted-const-decls @hoisted-consts))
-            ;; EPIC-012/ITER-0025 → ITER-0037: cross-package calls now resolve to
-            ;; a public fn's OWN exported PascalCase name (emit-go-name), so the
-            ;; `LG_<go>` forwarding-wrapper indirection is gone — no wrapper decls
-            ;; are emitted. (*emit-exported-wrappers*/*wrapper-target-names* and
-            ;; exported-wrapper-decl are retained only as the legacy manual
-            ;; single-ns path; the whole-program collector no longer needs them.)
-            wrapper-results []
-            ;; Native type/struct/method decls lead the file; Go resolves
-            ;; package-scope references regardless of declaration order.
-            all-results (into (into (into (into type-decls valid-results) extra-decls) cached-var-decls) wrapper-results)
-            ;; Carry the accumulated native-module imports (corefns, …) into the
-            ;; file's import block via a decl-less import-only result.
-            native-import-results (if (seq @native-imports)
-                                    [{:decl nil
-                                      :imports (mapv (fn [p] {:path p}) (sort @native-imports))}]
-                                    [])
-            all-results (into all-results native-import-results)
-            file-ast (lower-go/file pkg-name all-results)
-            ;; Per-fn records for downstream consumers (native-entry frame, …).
-            ;; Only entries that actually lowered a named top-level fn — helpers
-            ;; / init / import-only results have no :fn-name and are omitted.
-            fns (mapv (fn [r]
-                        {:fn-name (:fn-name r)
-                         :go-name (:go-name r)
-                         :arity (:arity r)
-                         :needs-error? (:needs-error? r)
-                         :param-specs (vec (:param-specs r))
-                         :param-types (vec (:param-types r))
-                         :result-spec (:result-spec r)})
-                      (filterv :fn-name valid-results))]
-        {:source (gogen/render file-ast)
-         :ns (str ns-name)
-         :pkg pkg-name
-         :fns fns}))))
-
-(defn lower-ns-to-go [pkg-name ns-name forms]
-  "Compatibility wrapper: rendered Go source only. Prefer
-   lower-ns-to-go-result when the caller needs collision-resolved :go-name /
-   :needs-error? / arity metadata (e.g. the #425 native-entry frame)."
+(defn lower-ns-to-go
+  "Compatibility wrapper returning rendered Go source only."
+  [pkg-name ns-name forms]
   (:source (lower-ns-to-go-result pkg-name ns-name forms)))
 
-;; --- EPIC-012 / ITER-0025: whole-program cross-package direct-call collector ---
-
-(defn- collect-ns-exports [pkg-name ns-sym forms import-path]
-  "Phase-0 discovery for one namespace: run pass-1 lowering (no cross-pkg
-   registry) and return {:exports {<key> <cross-pkg-entry>} :refs #{[ns name]}}.
-   :exports are this ns's direct-callable fns re-keyed for cross-package dispatch
-   via the canonical registry-entry-from-result, then stamped with :go-pkg =
-   import-path. The :go-name is the fn's OWN exported PascalCase name (public fns
-   are their own callable name — no `LG_` forwarding wrapper), so a cross-package
-   call resolves to `pkg.Conj(ec,…)`. :refs are the cross-ns callees it references
-   (same-ns calls filtered — those resolve intra-package with no import)."
-  ;; Derive this ns's OWN deftype/protocol registries (mirrors lower-ns-to-go)
-  ;; and bind them BEFORE lowering computes :needs-error?, so the cross-package
-  ;; effect recorded here matches lower-ns-to-go's emitted signature. Without
-  ;; them, call-error-free? cannot see the ns's protocol methods, so a fn that
-  ;; devirtualizes protocol dispatch (1-value) is recorded as error-producing
-  ;; (2-value) — a cross-package disagreement that miscompiles the caller
-  ;; (`v, callErr = OneValueFn(...)` against a `(vm.Value)` signature).
-  (let [decl-forms  (filterv declaration-form? forms)
-        defn-forms  (filterv (complement declaration-form?) forms)
-        captures    (mapv (fn [form] (binding [*target* :go] (compile-form* form))) decl-forms)
-        protocols   (filterv (fn [c] (= :defprotocol (:decl-kind c))) captures)
-        deftypes    (filterv (fn [c] (= :deftype (:decl-kind c))) captures)
-        protocol-method-set (into #{} (mapcat (fn [p] (map (fn [m] (str (first m))) (:methods p))) protocols))
-        dt-reg       (deftype-registries deftypes)
-        ctor-types   (:ctor-types dt-reg)
-        ctors        (:ctors dt-reg)
-        field-owners (:field-owners dt-reg)
-        field-types  (:field-types dt-reg)
-        ctor-field-types (:ctor-field-types dt-reg)]
-    (binding [*ns* (the-ns ns-sym)
-              ir.passes.typeinfer/*typeinfer-max-drains* nil
-              ir.passes.typeinfer/*deftype-ctor-types* (when (seq ctor-types) ctor-types)
-              ir.passes.typeinfer/*deftype-field-types* (when (seq field-types) field-types)
-              ;; Same pure map bound in lower-ns-to-go so the registry's :go-name and
-              ;; the emitted decl agree on a collision-resolved export name.
-              lower-go/*export-name-overrides* (lower-go/build-export-name-map forms)
-              lower-go/*private-name-overrides* (lower-go/build-private-name-map forms)
-              lower-go/*deftype-ctors* (when (seq ctors) ctors)
-              lower-go/*deftype-ctor-field-types* (when (seq ctor-field-types) ctor-field-types)
-              lower-go/*protocol-methods* (when (seq protocol-method-set) protocol-method-set)
-              ir.passes.infer-arg-types/*deftype-field-owners* (when (seq field-owners) field-owners)
-              lower-go/*protocol-method-sigs* (let [s (protocol-method-sigs deftypes)]
-                                                (when (seq s) s))]
-      (let [cross   (atom {})
-            results (binding [lower-go/*cross-ns-vars-used* cross]
-                      (lower-defn-forms (order-defn-forms defn-forms)))
-            exports (reduce
-                      (fn [m r]
-                        ;; Skip private fns: they lower to unexported Go names and
-                        ;; are intra-package only. Exporting one keys the cross-pkg
-                        ;; registry to an unexported name, so a same-package caller
-                        ;; self-qualifies (`pkg.fn`) and imports its own package.
-                        (let [base (when (and (:decl r) (not (:private? r)))
-                                     (lower-go/registry-entry-from-result r ns-sym pkg-name))]
-                          (if base
-                            (into m (map (fn [kv]
-                                           [(key kv) (assoc (val kv)
-                                                            :go-pkg  import-path)])
-                                         base))
-                            m)))
-                      {} results)
-            ns-str  (str ns-sym)
-            refs    (reduce (fn [s kv]
-                              (let [k (key kv)]      ; k = [ns-str name-str]
-                                (if (= (first k) ns-str) s (conj s k))))
-                            #{} @cross)]
-        {:exports exports :refs refs}))))
-
-(defn- cross-pkg-owners [global-reg]
-  "Internal-ns symbols that OWN at least one cross-package export — i.e. the
-   packages a direct call would `import`."
-  (reduce (fn [s k] (conj s (first k))) #{} (keys global-reg)))
-
-(defn- cross-pkg-dep-graph [specs collected owners]
-  "Candidate cross-package call graph: caller-internal-ns -> #{callee-internal-ns},
-   over refs whose callee package actually owns a registry export (those are the
-   edges that would become Go imports). Self-edges dropped. A cycle here is a Go
-   import cycle, so these edges are what must be kept acyclic."
-  (reduce
-    (fn [m i]
-      (let [caller  (lower-go/internal-ns-sym (str (nth (nth specs i) 1)))
-            callees (reduce (fn [s ref]
-                              (let [q (lower-go/internal-ns-sym (first ref))]
-                                (if (or (= q caller) (not (contains? owners q)))
-                                  s
-                                  (conj s q))))
-                            #{} (:refs (nth collected i)))]
-        (assoc m caller (into (get m caller #{}) callees))))
-    {} (range (count specs))))
-
-(defn- transitive-reach [graph]
-  "graph: node -> #{direct successors}. Returns node -> #{all nodes reachable via
-   one or more edges}. Fixpoint over the finite node set."
-  (let [nodes (keys graph)]
-    (loop [reach (reduce (fn [m n] (assoc m n (get graph n #{}))) {} nodes)]
-      (let [nxt (reduce
-                  (fn [m n]
-                    (assoc m n
-                           (reduce (fn [acc s] (into acc (get reach s #{})))
-                                   (get reach n #{})
-                                   (get reach n #{}))))
-                  {} nodes)]
-        (if (= nxt reach) reach (recur nxt))))))
-
-(defn- acyclic-registry-for [global-reg reach caller]
-  "global-reg minus entries whose owner package can transitively reach `caller`:
-   keeping such a `caller -> owner` edge would close an import cycle, so that call
-   stays on the cached-var trampoline until cycle support exists. DAG edges
-   (including an acyclic external caller into a cyclic component) are preserved."
-  (reduce (fn [m kv]
-            (let [q (first (key kv))]
-              (if (or (= q caller) (not (contains? (get reach q #{}) caller)))
-                (assoc m (key kv) (val kv))
-                m)))
-          {} global-reg))
-
-(defn- program-pkg-idents
-  "Go package identifiers of the program's own packages: each spec's package
-   name and the last segment of its import path. Bound for both phases, so the
-   private-fn names phase 0 records are the ones phase 1 emits."
+(defn lower-all-ns-to-go-result
+  "Whole-program Go lowering with cross-package direct calls."
   [specs]
-  (reduce (fn [acc s]
-            (let [path (str (nth s 3))
-                  i    (last-index-of path \/)]
-              (conj acc (str (nth s 0)) (if i (subs path (inc i)) path))))
-          #{} specs))
+  ((lazy-fn 'ir.passes.go-pipeline 'lower-all-ns-to-go-result) specs))
 
-(defn lower-all-ns-to-go-result [specs]
-  "Whole-program Go lowering with cross-package direct calls (EPIC-012/ITER-0025).
-   specs: vector of positional [pkg-name ns-sym forms import-path]. Phase 0 collects the
-   global cross-package registry + the set of fns referenced cross-package; phase
-   1 lowers every namespace with that registry visible (a call into another
-   lowered package emits `pkg.LG_<go>(ec, …)`) and emits an exported wrapper for
-   each cross-referenced fn. Two SEPARATED phases (collect-all then emit-all), so
-   emission order is irrelevant: the global registry is complete before any
-   package is emitted. Soundness: registry visibility only turns trampolines into
-   direct calls (or the same trampoline on coercion failure) — it never causes a
-   fn that emitted in phase 0 to bail in phase 1 — so every confirmed export's
-   wrapper is emitted; `make check-generated`'s compile step is the hard backstop
-   against any residual dangling reference. Returns a vector of
-   lower-ns-to-go-result maps in spec order; a namespace that fails to lower
-   yields nil at its slot (the Go driver treats nil as a per-ns failure,
-   preserving per-namespace resilience)."
-  (binding [lower-go/*reserved-pkg-idents* (program-pkg-idents specs)]
-    (let [collected  (mapv (fn [s]
-                             (try
-                               (collect-ns-exports (nth s 0) (nth s 1) (nth s 2) (nth s 3))
-                               (catch e
-                                 (println (str "WARNING: cross-pkg collect failed for "
-                                               (nth s 1) ": " e))
-                                 {:exports {} :refs #{}})))
-                           specs)
-          global-reg (reduce (fn [m c] (merge m (:exports c))) {} collected)
-          ;; Normalize each ref's ns through internal-ns-sym so the wrapper-target
-          ;; match agrees with the registry key space (a ref to clojure.core/nil?
-          ;; and the lowered ns `core` both reduce to 'core) — otherwise the
-          ;; alias-remapped namespaces emit no wrappers and their callers dangle.
-          targets    (reduce (fn [s c]
-                               (into s (map (fn [k] [(lower-go/internal-ns-sym (first k)) (second k)])
-                                            (:refs c))))
-                             #{} collected)
-          ;; Cross-package edges must stay acyclic or the emitted Go has an import
-          ;; cycle. Build the candidate call graph, take its transitive closure,
-          ;; and give each package a registry view that excludes any callee able to
-          ;; reach back to it (those calls keep trampolining). Cycle-free programs
-          ;; are unaffected — every callee passes the reach test.
-          owners     (cross-pkg-owners global-reg)
-          dep-graph  (cross-pkg-dep-graph specs collected owners)
-          reach      (transitive-reach dep-graph)]
-      (binding [*wrapper-target-names*   targets
-                *emit-exported-wrappers* true]
-        (mapv (fn [s]
-                (let [caller (lower-go/internal-ns-sym (str (nth s 1)))]
-                  (binding [*cross-pkg-registry* (acyclic-registry-for global-reg reach caller)]
-                    (try
-                      (lower-ns-to-go-result (nth s 0) (nth s 1) (nth s 2))
-                      (catch e
-                        (println (str "WARNING: Go lowering failed for " (nth s 1) ": " e))
-                        nil)))))
-              specs)))))
-
-(defn lower-all-ns-to-go [specs]
-  "Compatibility wrapper: vector of rendered Go source strings (or nil). Prefer
-   lower-all-ns-to-go-result when the caller needs per-fn lowering metadata."
-  (mapv (fn [r] (when r (:source r)))
-        (lower-all-ns-to-go-result specs)))
+(defn lower-all-ns-to-go
+  "Compatibility wrapper returning a vector of rendered Go source strings (or nil)."
+  [specs]
+  ((lazy-fn 'ir.passes.go-pipeline 'lower-all-ns-to-go) specs))

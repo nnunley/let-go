@@ -8,7 +8,6 @@
   (:require
    [ir.build :as build]
    [ir.data]
-   [ir.lower-go :as lower-go]
    [ir.passes.mutability :as mut]))
 
 (def ^:private max-inline-insts 40)
@@ -178,16 +177,155 @@
             ;; Remove the call instruction
             (ir/remove-inst! f bid call-nid)))))))
 
+(defn- any-fn-template? [aux]
+  (and (map? aux)
+       (or (= (:kind aux) :fn-template)
+           (= (:kind aux) :multi-fn-template))))
+
+(defn- term-targets [op aux]
+  (cond
+    (= op :branch)    [aux]
+    (= op :branch-if) [(ir/cond-target-true aux) (ir/cond-target-false aux)]
+    :else             []))
+
+(defn compute-param-sources [f]
+  (let [m (atom {})]
+    (doseq [bid (ir/blocks f)]
+      (let [params (ir/block-params bid f)
+            np     (count params)]
+        (doseq [p (ir/block-preds bid f)]
+          (let [term (ir/block-term p f)]
+            (when term
+              (let [op (ir/op term f) aux (ir/aux term f)]
+                (doseq [bt (term-targets op aux)]
+                  (when (and bt (= (ir/branch-target-target bt) bid))
+                    (let [args (ir/branch-target-args bt)]
+                      (loop [i 0]
+                        (when (< i np)
+                          (when (< i (count args))
+                            (let [pid (nth params i)
+                                  a   (nth args i)]
+                              (swap! m update pid (fn [v] (conj (or v []) a)))))
+                          (recur (inc i)))))))))))))
+    @m))
+
+(defn- block-arg-sources [f nid]
+  (if-let [srcs (:param-sources (deref f))]
+    (get srcs nid)
+    (get (compute-param-sources f) nid)))
+
+(defn- closure-param-dep
+  "The block parameter whose closure value resolving nid reads, or nil."
+  [f nid]
+  (let [op   (ir/op nid f)
+        refs (ir/refs nid f)]
+    (cond
+      (= op :block-arg)                             nid
+      (and (= op :make-closure) (= 1 (count refs))) (recur f (nth refs 0))
+      (and (= op :push-closed) (= 2 (count refs)))  (recur f (nth refs 0))
+      :else                                         nil)))
+
+(defn- resolve-closure
+  "Resolve nid through make-closure/push-closed to {:template <aux> :captures [nid …]}."
+  [f param-val nid]
+  (let [op   (ir/op nid f)
+        aux  (ir/aux nid f)
+        refs (ir/refs nid f)]
+    (cond
+      (and (= op :const) (any-fn-template? aux))
+      {:template aux :captures []}
+
+      (= op :make-closure)
+      (if (= 1 (count refs))
+        (let [base (resolve-closure f param-val (nth refs 0))]
+          (if (map? base) (assoc base :closure? true) base))
+        nil)
+
+      (= op :push-closed)
+      (if (= 2 (count refs))
+        (let [base (resolve-closure f param-val (nth refs 0))]
+          (if (map? base)
+            (assoc base :captures (conj (:captures base) (nth refs 1)))
+            base))
+        nil)
+
+      (= op :block-arg) (param-val nid)
+      :else             nil)))
+
+(defn- agree-closures [vals]
+  (let [real (filterv (fn [v] (not= v :pending)) vals)]
+    (cond
+      (empty? real)                             :pending
+      (some nil? real)                          nil
+      (every? (fn [v] (= v (first real))) real) (first real)
+      :else                                     nil)))
+
+(defn- solve-closure-params [f root known]
+  (let [reads (atom {})
+        users (atom {})]
+    (loop [todo [root]]
+      (when (seq todo)
+        (let [p    (peek todo)
+              todo (pop todo)]
+          (if (contains? (deref reads) p)
+            (recur todo)
+            (let [ds (vec (distinct
+                            (keep (fn [src]
+                                    (let [d (closure-param-dep f src)]
+                                      (when (and d (not (contains? known d))) d)))
+                                  (block-arg-sources f p))))]
+              (swap! reads assoc p ds)
+              (doseq [d ds]
+                (swap! users update d (fn [us] (conj (or us []) p))))
+              (recur (into todo ds)))))))
+    (let [params (vec (keys (deref reads)))
+          vals   (atom (zipmap params (repeat :pending)))
+          lookup (fn [p]
+                   (if (contains? (deref vals) p)
+                     (get (deref vals) p)
+                     (get known p)))]
+      (loop [work params queued (set params)]
+        (when (seq work)
+          (let [p      (peek work)
+                work   (pop work)
+                queued (disj queued p)
+                v      (agree-closures
+                         (mapv (fn [src] (resolve-closure f lookup src))
+                               (block-arg-sources f p)))]
+            (if (= v (get (deref vals) p))
+              (recur work queued)
+              (let [wake (vec (remove queued (get (deref users) p)))]
+                (swap! vals assoc p v)
+                (recur (into work wake) (into queued wake)))))))
+      (reduce-kv (fn [m p v] (assoc m p (if (= v :pending) nil v)))
+                 {}
+                 (deref vals)))))
+
+(defn closure-info
+  "Resolve the closure a value refers to: {:template <aux> :captures [nid …]} or nil."
+  [f nid]
+  (let [memo  (:closure-memo (deref f))
+        known (if memo (deref memo) {})
+        p     (closure-param-dep f nid)
+        fresh (if (and p (not (contains? known p)))
+                (solve-closure-params f p known)
+                {})]
+    (when (and memo (seq fresh))
+      (swap! memo merge fresh))
+    (resolve-closure f
+                     (fn [q] (if (contains? fresh q) (get fresh q) (get known q)))
+                     nid)))
+
 (defn- closure-callee
   "If call-nid's callee (refs[0]) is a locally-constructed closure whose template
    is a single inner Function, return {:inner <Function> :captures [nid…]}; else
-   nil. Reuses lower-go/closure-info to walk make-closure/push-closed lineage.
+   nil.
    This is the higher-order devirt path: after named-defn inlining exposes a
    combinator's closure as a known literal, its immediate application is spliced
    inline instead of dispatched via rt.InvokeValueEC."
   [f call-nid]
   (let [head (nth (ir/refs call-nid f) 0)
-        info (lower-go/closure-info f head)]
+        info (closure-info f head)]
     (when info
       (let [tmpl (:template info)]
         (when (and (map? tmpl) (= :fn-template (:kind tmpl)))

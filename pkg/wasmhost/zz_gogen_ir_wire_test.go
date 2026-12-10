@@ -31,6 +31,7 @@ import (
 	_ "github.com/nooga/let-go/pkg/rt/core_go_lowered/ir/passes/dce"
 	_ "github.com/nooga/let-go/pkg/rt/core_go_lowered/ir/passes/entry_frame"
 	_ "github.com/nooga/let-go/pkg/rt/core_go_lowered/ir/passes/fusion"
+	_ "github.com/nooga/let-go/pkg/rt/core_go_lowered/ir/passes/go_pipeline"
 	_ "github.com/nooga/let-go/pkg/rt/core_go_lowered/ir/passes/infer_arg_types"
 	_ "github.com/nooga/let-go/pkg/rt/core_go_lowered/ir/passes/inline"
 	_ "github.com/nooga/let-go/pkg/rt/core_go_lowered/ir/passes/lambda_lift"
