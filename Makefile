@@ -109,7 +109,7 @@ $(LG-PROMOTED): $(LG) $(BOOTPROBE) $(SMOKE-SOURCES)
 	install -m 0755 $(LG) $@
 	@echo "promoted $(LG) -> $@"
 
-$(BOOTPROBE): $(GO) $(BOOTPROBE-SOURCES) $(ROOT-GO-FILES) pkg/**/* pkg/rt/core_compiled.lgb
+$(BOOTPROBE): $(GO) $(BOOTPROBE-SOURCES) $(ROOT-GO-FILES) pkg/**/* pkg/rt/core_compiled.lgb pkg/rt/ir_compiled.lgb
 	@mkdir -p $(BUILD-DIR)
 	go build -o $@ ./cmd/bootprobe
 
@@ -151,6 +151,9 @@ pkg/rt/corefns/zz_primitives_generated.go: $(COREFNS-SOURCES) $(GO)
 
 pkg/rt/core_compiled.lgb: pkg/rt/zz_primitives_generated.go pkg/rt/corefns/zz_primitives_generated.go $(CORE-LG-FILES) $(LGBGEN-SOURCES) $(GO)
 	go run -tags bootstrap ./cmd/lgbgen
+
+pkg/rt/ir_compiled.lgb: pkg/rt/core_compiled.lgb
+	@test -f $@ || go run -tags bootstrap ./cmd/lgbgen
 
 # Lowered-Go target. The -tags gogen_ir build path links these generated
 # Go files in place of the bytecode-VM IR pipeline. Same staleness story
@@ -204,12 +207,12 @@ check-lowered-fresh:
 		exit 1; \
 	fi
 
-$(LG): $(GO) $(ROOT-GO-FILES) pkg/**/* pkg/rt/core_compiled.lgb
+$(LG): $(GO) $(ROOT-GO-FILES) pkg/**/* pkg/rt/core_compiled.lgb pkg/rt/ir_compiled.lgb
 	which go
 	@mkdir -p $(BUILD-DIR)
 	go build -ldflags="-s -w -X main.commit=$(COMMIT)" -o $@ .
 
-$(LG-PROFILE): $(GO) $(ROOT-GO-FILES) pkg/**/* pkg/rt/core_compiled.lgb
+$(LG-PROFILE): $(GO) $(ROOT-GO-FILES) pkg/**/* pkg/rt/core_compiled.lgb pkg/rt/ir_compiled.lgb
 	which go
 	@mkdir -p $(BUILD-DIR)
 	go build -tags lg_profile -ldflags="-s -w -X main.commit=$(COMMIT)" -o $@ .
@@ -245,7 +248,7 @@ test-gogen-diff-gate:
 	@echo "Notice: target 'test-gogen-diff-gate' is deprecated; use 'make test' instead." >&2
 	@scripts/test-gogen-diff-short.sh
 
-test: pkg/**/* pkg/rt/core_compiled.lgb $(GO)
+test: pkg/**/* pkg/rt/core_compiled.lgb pkg/rt/ir_compiled.lgb $(GO)
 ifeq ($(strip $(RUN)$(LG_TEST)),)
 ifeq ($(PKG),./test/...)
 ifeq ($(COUNT),1)

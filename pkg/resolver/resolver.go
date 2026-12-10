@@ -269,12 +269,12 @@ func (r *NSResolver) loadEmbedded(name string) (*vm.Namespace, error) {
 	// Try precompiled bytecode first — unless this ns is pinned to source
 	// loading via LG_FORCE_SOURCE_NS (dev loop; see forceSourceNS).
 	if !forceSourceNS(name) {
-		chunk, err := compiler.PrecompiledNSChunk(name)
+		chunk, typeScope, err := compiler.PrecompiledNSChunkWithScope(name)
 		if err != nil {
 			return nil, err
 		}
 		if chunk != nil {
-			return r.execPrecompiled(name, chunk)
+			return r.execPrecompiledWithScope(name, chunk, typeScope)
 		}
 	}
 
@@ -303,13 +303,21 @@ func (r *NSResolver) loadEmbedded(name string) (*vm.Namespace, error) {
 	return ns, nil
 }
 
-// execPrecompiled executes a precompiled namespace chunk.
+// execPrecompiled executes a precompiled namespace chunk using the core bundle's TypeScope.
 func (r *NSResolver) execPrecompiled(name string, chunk *vm.CodeChunk) (*vm.Namespace, error) {
+	return r.execPrecompiledWithScope(name, chunk, compiler.PrecompiledTypeScope())
+}
+
+// execPrecompiledWithScope executes a precompiled namespace chunk under typeScope.
+func (r *NSResolver) execPrecompiledWithScope(name string, chunk *vm.CodeChunk, typeScope *vm.TypeScope) (*vm.Namespace, error) {
 	r.cloading[name] = true
 	defer delete(r.cloading, name)
 
+	if typeScope == nil {
+		typeScope = compiler.PrecompiledTypeScope()
+	}
 	ons := r.ctx.CurrentNS()
-	err := vm.WithTypeScope(compiler.PrecompiledTypeScope(), func() error {
+	err := vm.WithTypeScope(typeScope, func() error {
 		f := vm.NewFrame(chunk, nil)
 		f.SetExecContext(r.ctx.EvaluationExecContext())
 		_, err := f.RunProtected()
@@ -327,6 +335,7 @@ func (r *NSResolver) execPrecompiled(name string, chunk *vm.CodeChunk) (*vm.Name
 	}
 	nns := r.ctx.CurrentNS()
 	r.ctx.SetCurrentNS(ons)
+	rt.ClearNSNeedsLoad(name)
 	// gogen_ir: drain Go-native overrides registered by the lowered
 	// package for this namespace (no-op on untagged builds).
 	rt.ApplyGoOverrides(nns)

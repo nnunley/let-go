@@ -11,6 +11,7 @@ import (
 	"os"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nooga/let-go/pkg/bytecode"
@@ -43,14 +44,92 @@ func CoreConsts() *vm.Consts {
 // deferred them.
 var precompiledCore *bytecode.ExecUnit
 
-// PrecompiledNSChunk returns the precompiled main chunk for a namespace, or
-// nil when the bundle does not define it. Decoding a deferred namespace's
-// chunks happens here, so it can fail.
-func PrecompiledNSChunk(name string) (*vm.CodeChunk, error) {
-	if precompiledCore == nil {
-		return nil, nil
+var (
+	precompiledIROnce sync.Once
+	precompiledIR     *bytecode.ExecUnit
+	precompiledIRErr  error
+)
+
+func isToolBundleNS(name string) bool {
+	if name == "ir.data" {
+		return false
 	}
-	return precompiledCore.NSChunk(name)
+	return name == "ir" || strings.HasPrefix(name, "ir.") ||
+		name == "lg.compiler" || strings.HasPrefix(name, "lg.compiler.") ||
+		strings.HasPrefix(name, "lg.commands.")
+}
+
+func markDeferredStubs(before map[string]*vm.Namespace, skip string) {
+	for nsName := range rt.AllNSes() {
+		if nsName == skip || before[nsName] != nil {
+			continue
+		}
+		if _, emb := rt.EmbeddedSource(nsName); emb {
+			rt.MarkNSNeedsLoad(nsName)
+		}
+	}
+}
+
+func loadPrecompiledIRBundle(triggerNS string) (*bytecode.ExecUnit, error) {
+	precompiledIROnce.Do(func() {
+		data := rt.LoadIRCompiledLGB()
+		if len(data) == 0 {
+			return
+		}
+		before := rt.AllNSes()
+		// Leave all namespaces deferred except the last entry (MainChunk, which
+		// DecodeBundle requires to stay decoded) and the triggering namespace.
+		deferNS := func(nsName string) bool {
+			return nsName != triggerNS && nsName != "lg.commands.compile"
+		}
+		unit, err := bytecode.DecodeBundle(data, rt.LGBVarResolver, deferNS)
+		if err != nil {
+			precompiledIRErr = fmt.Errorf("decode ir bundle: %w", err)
+			return
+		}
+		markDeferredStubs(before, triggerNS)
+		for _, nsName := range unit.NSOrder {
+			if nsName != triggerNS && before[nsName] == nil {
+				rt.DefNSBare(nsName)
+				rt.MarkNSNeedsLoad(nsName)
+			}
+		}
+		precompiledIR = unit
+	})
+	return precompiledIR, precompiledIRErr
+}
+
+// PrecompiledNSChunk returns the precompiled main chunk for a namespace, or
+// nil when no bundle defines it. Decoding a deferred namespace's chunks
+// happens here, so it can fail.
+func PrecompiledNSChunk(name string) (*vm.CodeChunk, error) {
+	chunk, _, err := PrecompiledNSChunkWithScope(name)
+	return chunk, err
+}
+
+// PrecompiledNSChunkWithScope returns the precompiled main chunk and owning
+// bundle TypeScope for a namespace, lazily decoding ir_compiled.lgb on first
+// tool/IR namespace load.
+func PrecompiledNSChunkWithScope(name string) (*vm.CodeChunk, *vm.TypeScope, error) {
+	if precompiledCore != nil {
+		before := rt.AllNSes()
+		chunk, err := precompiledCore.NSChunk(name)
+		markDeferredStubs(before, name)
+		if err != nil || chunk != nil {
+			return chunk, precompiledCore.Types, err
+		}
+	}
+	if isToolBundleNS(name) {
+		unit, err := loadPrecompiledIRBundle(name)
+		if err != nil || unit == nil {
+			return nil, nil, err
+		}
+		before := rt.AllNSes()
+		chunk, err := unit.NSChunk(name)
+		markDeferredStubs(before, name)
+		return chunk, unit.Types, err
+	}
+	return nil, nil, nil
 }
 
 // PrecompiledTypeScope returns the core bundle's TypeScope, to run one of its

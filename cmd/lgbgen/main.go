@@ -499,11 +499,8 @@ func main() {
 	// rt.init() has already run — native builtins are registered in CoreNS.
 	consts := vm.NewConsts()
 
-	// Phase 0: bootstrap ir.data. It is marked lgbgen:skip so it has no
-	// namespace chunk in the bundle, but the ir.* namespaces compiled for Go
-	// lowering need its consts interned. It compiles into the shared pool, and
-	// EncodeBundleOrdered emits every const in the pool, so it must run AFTER
-	// writeBundle (like the rest of ir.*) or its chunks leak into the .lgb.
+	// Phase 0: bootstrap ir.data into its own scratch pool so its chunks leak
+	// into neither core_compiled.lgb nor ir_compiled.lgb.
 	bootstrapIRData := func() {
 		src, ok := rt.EmbeddedSource("ir.data")
 		if !ok {
@@ -511,7 +508,8 @@ func main() {
 			os.Exit(1)
 		}
 		coreNS := rt.NS(rt.NameCoreNS)
-		c := compiler.NewCompiler(consts, coreNS)
+		irDataConsts := vm.NewConsts()
+		c := compiler.NewCompiler(irDataConsts, coreNS)
 		c.SetSource("<embedded:ir.data:lgbgen-bootstrap>")
 		if _, _, err := c.CompileMultiple(strings.NewReader(src)); err != nil {
 			fmt.Fprintf(os.Stderr, "ir.data bootstrap compilation failed: %v\n", err)
@@ -544,19 +542,20 @@ func main() {
 	// leave undecoded until required (bytecode.EncodeBundleDeferrable).
 	nsConstRanges := make(map[string]bytecode.ConstRange)
 
-	compileNS := func(ns embeddedNamespace) {
+	compileNSInto := func(ns embeddedNamespace, pool *vm.Consts, chunks map[string]*vm.CodeChunk, order *[]string, ranges map[string]bytecode.ConstRange) {
 		coreNS := rt.NS(rt.NameCoreNS)
-		c := compiler.NewCompiler(consts, coreNS)
+		c := compiler.NewCompiler(pool, coreNS)
 		c.SetSource("<embedded:" + ns.name + ">")
 
-		lo := len(consts.Values())
+		lo := len(pool.Values())
 		chunk, _, err := c.CompileMultiple(strings.NewReader(ns.src))
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "%s compilation failed: %v\n", ns.name, err)
 			os.Exit(1)
 		}
-		nsChunks[ns.name] = chunk
-		nsConstRanges[ns.name] = bytecode.ConstRange{Lo: lo, Hi: len(consts.Values())}
+		chunks[ns.name] = chunk
+		*order = append(*order, ns.name)
+		ranges[ns.name] = bytecode.ConstRange{Lo: lo, Hi: len(pool.Values())}
 		// Self-hosting (3b): if a Go-lowered native override is queued for this
 		// namespace (only under -tags gogen_ir), apply it now so the lowering
 		// pipeline runs on the NATIVE passes instead of the bytecode we just
@@ -570,40 +569,37 @@ func main() {
 		}
 	}
 
-	// Phase 1a: compile every non-build-tool namespace into the shared const
+	// Phase 1a: compile every non-build-tool namespace into the core const
 	// pool, in dependency order. The ir.* pipeline and the lg.compiler driver
-	// are deliberately kept OUT of the bytecode bundle (they load from source on
-	// demand at runtime — see isBundleSkippedTool and core.lg's *ir-compile*).
-	// They must be excluded HERE,
-	// before the bundle is encoded, because EncodeBundleOrdered emits every
-	// const in the pool (encoder.go) and each func const drags in its chunk —
-	// so filtering only the ns-order would NOT keep ir bytecode out of the
-	// .lgb; ir must never enter the pool before writeBundle.
+	// go into their own separate ir_compiled.lgb bundle so plain CLI boots
+	// never decode or retain them.
 	var toolNS []embeddedNamespace
 	for _, ns := range embeddedNS {
 		if isBundleSkippedTool(ns.name) {
 			toolNS = append(toolNS, ns)
 			continue
 		}
-		compileNS(ns)
-		bundleOrder = append(bundleOrder, ns.name)
+		compileNSInto(ns, consts, nsChunks, &bundleOrder, nsConstRanges)
 	}
 
-	// compileToolsForLowering compiles the bundle-skipped namespaces into VM
-	// state so the Go-lowering pass can resolve them. Kept in the order derived
-	// above, which carries the synthetic ir.build-after-passes edge
-	// (deriveGoLoweringOrder) — losing it makes lowering emit untyped
-	// arithmetic. Always runs AFTER the bundle is written so their consts never
-	// reach the .lgb pool.
-	compileToolsForLowering := func() {
+	// compileToolsForLowering compiles the build-tool / IR pipeline namespaces
+	// into an isolated const pool and returns their chunks/ranges so they can
+	// be encoded into ir_compiled.lgb and used by Go lowering.
+	compileToolsForLowering := func() (*vm.Consts, map[string]*vm.CodeChunk, []string, map[string]bytecode.ConstRange) {
+		irConsts := vm.NewConsts()
+		irChunks := make(map[string]*vm.CodeChunk, len(toolNS))
+		irOrder := make([]string, 0, len(toolNS))
+		irRanges := make(map[string]bytecode.ConstRange, len(toolNS))
+		coreNS := rt.NS(rt.NameCoreNS)
+		rt.SetNSLoader(resolver.NewNSResolver(compiler.NewCompiler(irConsts, coreNS), nil))
 		bootstrapIRData()
 		for _, ns := range toolNS {
-			compileNS(ns)
+			compileNSInto(ns, irConsts, irChunks, &irOrder, irRanges)
 		}
+		return irConsts, irChunks, irOrder, irRanges
 	}
 
-	// Emit artifacts. `both` writes the (ir-free) bundle first, then compiles
-	// ir and lowers the whole program to Go.
+	// Emit artifacts. `both` writes both bundles first, then lowers to Go.
 	if targetGo {
 		compileToolsForLowering()
 		runGoTarget(goOutDir, codeDir, goOpts)
@@ -614,15 +610,17 @@ func main() {
 		}
 		return
 	}
+	writeBundle(outPath, consts, nsChunks, bundleOrder, nsConstRanges, compress)
+	irConsts, irChunks, irOrder, irRanges := compileToolsForLowering()
+	irOutPath := filepath.Join(filepath.Dir(outPath), "ir_compiled.lgb")
+	writeBundle(irOutPath, irConsts, irChunks, irOrder, irRanges, compress)
+	if !targetBoth || codeDir == "" {
+		refreshManifest()
+	}
 	if targetBoth {
-		writeBundle(outPath, consts, nsChunks, bundleOrder, nsConstRanges, compress)
-		compileToolsForLowering()
 		runGoTarget(goOutDir, codeDir, goTargetOpts{})
 		return
 	}
-
-	// Bytecode mode: write .lgb bundle (ir.* excluded).
-	writeBundle(outPath, consts, nsChunks, bundleOrder, nsConstRanges, compress)
 }
 
 // writeBundle encodes the compiled namespace chunks into the .lgb bundle at
@@ -644,7 +642,6 @@ func writeBundle(outPath string, consts *vm.Consts, nsChunks map[string]*vm.Code
 
 	fmt.Printf("wrote %s (%d bytes, %d consts, %d namespaces)\n",
 		outPath, size, len(consts.Values()), len(nsChunks))
-	refreshManifest()
 }
 
 // writeFileAtomically writes path through a same-directory temporary file and

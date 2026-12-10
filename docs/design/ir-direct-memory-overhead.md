@@ -45,7 +45,8 @@ Running `benchmark/aot/ir-direct-run.lg map-filter` under `-tags "gogen_ir lg_pr
 ### Phase 2 — Precompiled Lazy IR Bundle (`DecodeBundle`) + Native-Only Namespace Fast-Path
 
 - **Phase 2A (Priority — `DecodeBundle` for `ir.*`):**
-  - Extend `cmd/lgbgen` to emit a second embedded bundle (`pkg/rt/ir_compiled.lgb`) containing the `ir.*` pipeline namespaces encoded with `bytecode.EncodeBundleDeferrable`, keeping `pkg/rt/core_compiled.lgb` untouched so normal CLI cold-start remains within the `8 ms` boot budget.
+  - Extend `cmd/lgbgen` to emit a second bundle (`pkg/rt/ir_compiled.lgb`) containing the `ir.*` pipeline namespaces encoded with `bytecode.EncodeBundleDeferrable`, keeping `pkg/rt/core_compiled.lgb` untouched so normal CLI cold-start remains within the `8 ms` boot budget.
+  - Use a hybrid Option 3 distribution: keep default `lg` binaries at 0 byte overhead by loading `pkg/rt/ir_compiled.lgb` externally via read-only `mmap` when present (falling back cleanly to embedded `.lg` source), while embedding `ir_compiled.lgb` directly under `-tags gogen_ir`.
   - Decode `ir_compiled.lgb` lazily via `bytecode.DecodeBundle` ONLY when an `ir.*` namespace is actually required, materializing individual namespaces on demand via `NSChunk` (skipping the `.lg` reader, macroexpansion, `List` ASTs, `FormSource`, and compiler allocations).
 - **Phase 2B (Native-Only NS Fast-Path under `-tags gogen_ir`):**
   - Register lightweight Go descriptors for pure-`defn` lowered `ir.*` namespaces so `-tags gogen_ir` can populate their vars directly from the already-linked `pkg/rt/core_go_lowered/ir/**` packages without decoding or executing bytecode chunks where unnecessary.

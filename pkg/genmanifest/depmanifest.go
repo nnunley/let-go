@@ -327,6 +327,12 @@ var outputSpecs = []outputSpec{
 		genBuildTags:      []string{"bootstrap"},
 	},
 	{
+		output:            "pkg/rt/ir_compiled.lgb",
+		inputSweeps:       []sweep{{"pkg/rt/core", ".lg"}},
+		genPackagePattern: "./cmd/lgbgen",
+		genBuildTags:      []string{"bootstrap"},
+	},
+	{
 		output:            "pkg/rt/core_go_lowered/",
 		inputSweeps:       []sweep{{"pkg/rt/core", ".lg"}},
 		genPackagePattern: "./cmd/lgbgen",

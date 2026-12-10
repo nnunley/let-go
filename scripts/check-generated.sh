@@ -18,7 +18,8 @@ pkg/rt/ir_bridge_generated.go
 pkg/rt/core/ir/data/generated.lg
 pkg/rt/zz_primitives_generated.go
 pkg/rt/corefns/zz_primitives_generated.go
-pkg/rt/core_compiled.lgb'
+pkg/rt/core_compiled.lgb
+pkg/rt/ir_compiled.lgb'
 
 # generated.sums is refreshed as a side effect of bundle generation. Preserve
 # it to keep this check non-mutating, but do not compare it here: the separate
