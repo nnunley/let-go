@@ -1,6 +1,6 @@
 ---
 status: active
-last-verified: 2026-12-09
+last-verified: 2026-12-10
 authoritative-for:
   - ir-direct-memory-overhead
 human-verified:
@@ -59,7 +59,40 @@ Running `benchmark/aot/ir-direct-run.lg map-filter` under `-tags "gogen_ir lg_pr
 
 ### Phase 4 — Release Retained IR Graphs in `ir.direct`
 
-- Remove the retained `ir-fn` reference from `CompiledFn` (compiling boxed `FlatCode` up front or dropping `ir-fn` once compiled) so large user namespaces do not pin SSA IR atoms after `arity-checked` returns.
+- **Phase 4 — Release Retained IR Graphs in `ir.direct`**
+
+  - Remove the retained `ir-fn` reference from `CompiledFn` (compiling boxed `FlatCode` up front in `arity-checked` and capturing only `fname` string in the `:else` error path) so large user namespaces do not pin SSA IR atoms after `arity-checked` returns.
+
+---
+
+## Measured Results (2026-12-10, Apple M3)
+
+### Heap Progression (`benchmark/aot/ir-direct-run.lg map-filter`, `-tags "gogen_ir lg_profile"`)
+
+| Stage | Live Heap (`inuse_space`) | Total Allocations (`alloc_space`) | Notes |
+|---|---|---|---|
+| Baseline (Phase 0) | `23.41 MB` | `62.2 MB` | `FormSource` + full `ir.*` source compile |
+| Phase 1 (Scoped + Weak `FormSource`) | `13.06 MB` (`-44.2%`) | — | AST & `FormSourceMap` pinned entries eliminated |
+| Phase 2A (Option 3 `ir_compiled.lgb` + `DecodeBundle`) | `9.47 MB` | `19.24 MB` | Default `build/lg` unchanged at `15 MB` (mmap); embedded under `gogen_ir` |
+| Phase 2B (Native-only pure-`defn` `ir.*` fast-path) | `7.34 MB` | — | 11 pure-`defn` `ir.*` namespaces skip bytecode chunk load under `gogen_ir` |
+| Phase 3 (Decouple `pipeline` & `inline` from backends) | `5.83 MB` | `13.39 MB` | `ir.passes.go-pipeline`, `ir.lower-go`, `ir.lower`, `ir.structurize` stay unloaded |
+| Phase 4 (Drop retained `ir-fn` from `CompiledFn`) | **`5.83 MB`** (`-75.1%`) | **`16.09 MB`** (`-74.1%`) | SSA `ir-fn` graphs released immediately after compilation |
+
+### Quiesced Benchmark Suite ([`benchmark/results.md`](../../benchmark/results.md))
+
+Comparing `let-go ir-direct` before Phase 1 vs after Phase 4 against `let-go` (bytecode VM):
+
+| Metric | Bytecode (`let-go`) | `ir-direct` Before | `ir-direct` After | Net Change |
+|---|---|---|---|---|
+| `fib(35)` Peak RSS | `19.7 MB` | `51.9 MB` | **`31.5 MB`** (`1.6x`) | **`-20.4 MB` (`-39%`)** |
+| `reduce 1M` Peak RSS | `22.2 MB` | `64.9 MB` | **`34.7 MB`** (`1.6x`) | **`-30.2 MB` (`-47%`)** |
+| `map-filter` CLI wall-clock | `7.5 ms` | `82.3 ms` | **`20.1 ms`** | **`4.1x` faster** |
+| `fib` wall-clock | `1.884 s` | — | **`1.588 s`** (`0.84x`) | Faster than bytecode |
+| `loop-recur` wall-clock | `53.2 ms` | — | **`48.4 ms`** (`0.91x`) | Faster than bytecode |
+| `tak` wall-clock | `2.145 s` | — | **`1.958 s`** (`0.91x`) | Faster than bytecode |
+| `reduce` wall-clock | `31.4 ms` | — | `43.9 ms` (`1.40x`) | Bounded by `~12 ms` load floor |
+| `transducers` wall-clock | `38.1 ms` | — | `43.6 ms` (`1.14x`) | Bounded by `~12 ms` load floor |
+| `persistent-map` wall-clock | `15.0 ms` | — | `39.9 ms` (`2.65x`) | Bounded by `~12 ms` load floor |
 
 ---
 

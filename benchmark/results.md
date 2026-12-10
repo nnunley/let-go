@@ -28,35 +28,36 @@ Clojure JVM times include full JVM startup (~350-500ms) which dominates short be
 |---|---|---|---|---|---|
 | **Version** | — | — | — | babashka v1.13.231 | Clojure CLI version 1.12.8.1686 |
 | **Platform** | Go bytecode VM | IR-direct VM (`gogen_ir`) | IR-lowered native Go | GraalVM native | JVM (HotSpot) |
-| **Binary/runtime size** | **15M** | 24M | 21M | 251M | 374M |
+| **Binary/runtime size** | **15M** | 25M | 21M | 251M | 374M |
 
 ### Startup Time
 
 | Runtime | Time |
 |---|---|
-| let-go | 7.3ms ± 0.2ms (1.0x) |
-| let-go ir-direct | 8.0ms ± 0.1ms (1.1x) |
-| let-go AOT | 7.3ms ± 0.2ms (1.0x) |
-| **baseline v1.12.2** | **5.6ms ± 0.2ms** (0.8x) |
-| babashka | 34.5ms ± 0.4ms (4.7x) |
-| clojure JVM | 0.251s ± 0.003s (34.3x) |
+| let-go | 6.8ms ± 0.1ms (1.0x) |
+| let-go ir-direct | 7.5ms ± 0.1ms (1.1x) |
+| let-go AOT | 6.8ms ± 0.1ms (1.0x) |
+| **baseline v1.12.2** | **5.5ms ± 0.1ms** (0.8x) |
+| babashka | 33.7ms ± 0.2ms (4.9x) |
+| clojure JVM | 0.249s ± 0.002s (36.6x) |
 
 ### Peak Memory Usage (RSS)
 
 | Workload | let-go | let-go ir-direct | let-go AOT | babashka | clojure JVM |
 |---|---|---|---|---|---|
-| startup (nil) | 18.4MB (1.0x) | 20.6MB (1.1x) | **18.2MB** (1.0x) | 33.0MB (1.8x) | 88.4MB (4.8x) |
-| fib(35) | **19.5MB** (1.0x) | 51.9MB (2.7x) | **19.5MB** (1.0x) | 83.4MB (4.3x) | 99.0MB (5.1x) |
-| reduce 1M | 22.3MB (1.0x) | 64.9MB (2.9x) | **22.1MB** (1.0x) | 65.3MB (2.9x) | 93.9MB (4.2x) |
+| startup (nil) | 18.3MB (1.0x) | 20.6MB (1.1x) | **18.0MB** (1.0x) | 33.0MB (1.8x) | 87.5MB (4.8x) |
+| fib(35) | 19.7MB (1.0x) | 31.5MB (1.6x) | **19.3MB** (1.0x) | 83.3MB (4.2x) | 98.6MB (5.0x) |
+| reduce 1M | **22.2MB** (1.0x) | 34.7MB (1.6x) | **22.2MB** (1.0x) | 65.2MB (2.9x) | 98.1MB (4.4x) |
 
 ### Performance
 
 | Benchmark | let-go | let-go ir-direct | let-go AOT | baseline v1.12.2 | babashka | clojure JVM |
 |---|---|---|---|---|---|---|
-| fib | 1.891s ± 0.007s (1.00x) | 1.662s ± 0.006s (0.88x) | **94.4ms ± 1.4ms** (0.05x) | 2.003s ± 0.014s (1.06x) | 0.857s ± 0.006s (0.45x) | 0.423s ± 0.003s (0.22x) |
-| loop-recur | 53.2ms ± 0.3ms (1.00x) | 0.109s ± 0.003s (2.05x) | **7.7ms ± 0.1ms** (0.14x) | 55.9ms ± 1.7ms (1.05x) | 52.1ms ± 0.5ms (0.98x) | 0.354s ± 0.005s (6.67x) |
-| map-filter | 7.4ms ± 0.1ms (1.00x) | 82.3ms ± 1.4ms (11.09x) | 7.5ms ± 0.1ms (1.01x) | **5.6ms ± 0.1ms** (0.76x) | 34.4ms ± 0.2ms (4.63x) | 0.278s ± 0.002s (37.51x) |
-| persistent-map | 15.0ms ± 0.3ms (1.00x) | 0.103s ± 0.001s (6.90x) | 14.5ms ± 0.2ms (0.97x) | **13.6ms ± 0.2ms** (0.91x) | 35.8ms ± 0.4ms (2.39x) | 0.372s ± 0.009s (24.85x) |
-| reduce | 31.8ms ± 0.4ms (1.00x) | 0.107s ± 0.005s (3.37x) | 31.8ms ± 0.5ms (1.00x) | **29.3ms ± 0.2ms** (0.92x) | 45.2ms ± 0.4ms (1.42x) | 0.272s ± 0.002s (8.55x) |
-| tak | 2.160s ± 0.025s (1.00x) | 2.067s ± 0.025s (0.96x) | **82.5ms ± 0.4ms** (0.04x) | 2.118s ± 0.177s (0.98x) | 0.995s ± 0.022s (0.46x) | 0.517s ± 0.024s (0.24x) |
-| transducers | 39.6ms ± 0.4ms (1.00x) | 0.115s ± 0.001s (2.90x) | **39.0ms ± 0.8ms** (0.99x) | 41.7ms ± 0.7ms (1.05x) | 43.6ms ± 0.8ms (1.10x) | 0.362s ± 0.027s (9.15x) |
+| fib | 1.884s ± 0.007s (1.00x) | 1.588s ± 0.006s (0.84x) | **94.4ms ± 1.1ms** (0.05x) | 1.996s ± 0.006s (1.06x) | 0.852s ± 0.006s (0.45x) | 0.421s ± 0.004s (0.22x) |
+| loop-recur | 53.2ms ± 0.3ms (1.00x) | 48.4ms ± 4.5ms (0.91x) | **7.6ms ± 0.1ms** (0.14x) | 54.9ms ± 0.4ms (1.03x) | 50.2ms ± 0.3ms (0.94x) | 0.346s ± 0.003s (6.51x) |
+| map-filter | 7.5ms ± 0.2ms (1.00x) | 20.1ms ± 0.2ms (2.69x) | 7.4ms ± 0.2ms (1.00x) | **5.6ms ± 0.1ms** (0.75x) | 33.5ms ± 0.4ms (4.49x) | 0.277s ± 0.003s (37.13x) |
+| persistent-map | 15.0ms ± 0.3ms (1.00x) | 39.9ms ± 0.4ms (2.65x) | 14.3ms ± 0.3ms (0.95x) | **13.5ms ± 0.2ms** (0.89x) | 34.4ms ± 0.3ms (2.29x) | 0.367s ± 0.004s (24.39x) |
+| reduce | 31.4ms ± 0.3ms (1.00x) | 43.9ms ± 0.6ms (1.40x) | 31.5ms ± 0.5ms (1.00x) | **28.9ms ± 0.2ms** (0.92x) | 45.3ms ± 0.7ms (1.44x) | 0.269s ± 0.002s (8.57x) |
+| tak | 2.145s ± 0.016s (1.00x) | 1.958s ± 0.010s (0.91x) | **80.3ms ± 0.5ms** (0.04x) | 2.013s ± 0.009s (0.94x) | 0.969s ± 0.014s (0.45x) | 0.437s ± 0.004s (0.20x) |
+| transducers | 38.1ms ± 0.3ms (1.00x) | 43.6ms ± 0.8ms (1.14x) | **35.6ms ± 0.3ms** (0.93x) | 37.6ms ± 0.7ms (0.99x) | 37.7ms ± 3.2ms (0.99x) | 0.282s ± 0.002s (7.40x) |
+

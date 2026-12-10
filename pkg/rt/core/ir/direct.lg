@@ -165,8 +165,6 @@
 
 (deftype FlatCode [^longs code ^longs iconsts ^objects consts ^long nvals ^long nivals ^long frame-stride ^long nargs int-args? has-self-call? ^long leaf-kind])
 
-(deftype CompiledFn [ir-fn arity variadic? int-code boxed-code-atom])
-
 (deftype RegStack [^objects vals ^longs ivals ^longs frames])
 
 (declare compile-ir-fn)
@@ -1853,13 +1851,6 @@
 
   ;; --- Invocation helpers & public entrypoints ---------------------------
 
-(defn- get-boxed-code [cf]
-  (let [a (. cf boxed-code-atom)]
-    (or @a
-        (let [bc (compile-ir-fn (. cf ir-fn) false)]
-          (reset! a bc)
-          bc))))
-
 (defn- run-fc-exec
   "Run FlatCode on pre-populated pooled or fresh stack arrays and return result."
   [fc ^objects vals ^longs ivals ^longs frames st-or-nil ^long self-arity self-fn caps]
@@ -2136,8 +2127,8 @@
   [f args]
   (eval-closed f args []))
 
-(defn- arity-error [f n expected qualifier]
-  (throw (ex-info (str "wrong number of args (" n ") passed to " (ir/fn-name f)
+(defn- arity-error [fname n expected qualifier]
+  (throw (ex-info (str "wrong number of args (" n ") passed to " fname
                        " — expected " qualifier expected)
                   {:fn :ir.direct/arity-error :type (type n) :value n})))
 
@@ -2148,27 +2139,27 @@
       (= lk 2) (fn [] (run-fc-leaf8-loop fc 0 0 0 *max-steps*))
       :else    (fn [] (run-fc-0 fc caps)))))
 
-(defn- arity-checked-1 [int-fc cf caps]
+(defn- arity-checked-1 [int-fc boxed-fc caps]
   (let [lk (. int-fc leaf-kind)]
     (cond
       (= lk 1)
       (fn [x0]
         (if (int? x0)
           (run-fc-leaf8-dag int-fc x0 0 0)
-          (run-fc-1v (get-boxed-code cf) x0 caps)))
+          (run-fc-1v boxed-fc x0 caps)))
 
       (= lk 2)
       (fn [x0]
         (if (int? x0)
           (run-fc-leaf8-loop int-fc x0 0 0 *max-steps*)
-          (run-fc-1v (get-boxed-code cf) x0 caps)))
+          (run-fc-1v boxed-fc x0 caps)))
 
       (. int-fc has-self-call?)
       (let [self-at (atom nil)
             inv     (fn [x0]
                       (if (int? x0)
                         (run-fc-1i int-fc x0 caps @self-at)
-                        (run-fc-1v (get-boxed-code cf) x0 caps)))]
+                        (run-fc-1v boxed-fc x0 caps)))]
         (reset! self-at inv)
         inv)
 
@@ -2176,29 +2167,29 @@
       (fn [x0]
         (if (int? x0)
           (run-fc-1i int-fc x0 caps nil)
-          (run-fc-1v (get-boxed-code cf) x0 caps))))))
+          (run-fc-1v boxed-fc x0 caps))))))
 
-(defn- arity-checked-2 [int-fc cf caps]
+(defn- arity-checked-2 [int-fc boxed-fc caps]
   (let [lk (. int-fc leaf-kind)]
     (cond
       (= lk 1)
       (fn [x0 x1]
         (if (and (int? x0) (int? x1))
           (run-fc-leaf8-dag int-fc x0 x1 0)
-          (run-fc-2vv (get-boxed-code cf) x0 x1 caps)))
+          (run-fc-2vv boxed-fc x0 x1 caps)))
 
       (= lk 2)
       (fn [x0 x1]
         (if (and (int? x0) (int? x1))
           (run-fc-leaf8-loop int-fc x0 x1 0 *max-steps*)
-          (run-fc-2vv (get-boxed-code cf) x0 x1 caps)))
+          (run-fc-2vv boxed-fc x0 x1 caps)))
 
       (. int-fc has-self-call?)
       (let [self-at (atom nil)
             inv     (fn [x0 x1]
                       (if (and (int? x0) (int? x1))
                         (run-fc-2ii int-fc x0 x1 caps @self-at)
-                        (run-fc-2vv (get-boxed-code cf) x0 x1 caps)))]
+                        (run-fc-2vv boxed-fc x0 x1 caps)))]
         (reset! self-at inv)
         inv)
 
@@ -2206,29 +2197,29 @@
       (fn [x0 x1]
         (if (and (int? x0) (int? x1))
           (run-fc-2ii int-fc x0 x1 caps nil)
-          (run-fc-2vv (get-boxed-code cf) x0 x1 caps))))))
+          (run-fc-2vv boxed-fc x0 x1 caps))))))
 
-(defn- arity-checked-3 [int-fc cf caps]
+(defn- arity-checked-3 [int-fc boxed-fc caps]
   (let [lk (. int-fc leaf-kind)]
     (cond
       (= lk 1)
       (fn [x0 x1 x2]
         (if (and (int? x0) (int? x1) (int? x2))
           (run-fc-leaf8-dag int-fc x0 x1 x2)
-          (run-fc-3vvv (get-boxed-code cf) x0 x1 x2 caps)))
+          (run-fc-3vvv boxed-fc x0 x1 x2 caps)))
 
       (= lk 2)
       (fn [x0 x1 x2]
         (if (and (int? x0) (int? x1) (int? x2))
           (run-fc-leaf8-loop int-fc x0 x1 x2 *max-steps*)
-          (run-fc-3vvv (get-boxed-code cf) x0 x1 x2 caps)))
+          (run-fc-3vvv boxed-fc x0 x1 x2 caps)))
 
       (. int-fc has-self-call?)
       (let [self-at (atom nil)
             inv     (fn [x0 x1 x2]
                       (if (and (int? x0) (int? x1) (int? x2))
                         (run-fc-3iii int-fc x0 x1 x2 caps @self-at)
-                        (run-fc-3vvv (get-boxed-code cf) x0 x1 x2 caps)))]
+                        (run-fc-3vvv boxed-fc x0 x1 x2 caps)))]
         (reset! self-at inv)
         inv)
 
@@ -2236,7 +2227,7 @@
       (fn [x0 x1 x2]
         (if (and (int? x0) (int? x1) (int? x2))
           (run-fc-3iii int-fc x0 x1 x2 caps nil)
-          (run-fc-3vvv (get-boxed-code cf) x0 x1 x2 caps))))))
+          (run-fc-3vvv boxed-fc x0 x1 x2 caps))))))
 
 (defn arity-checked
   "Wrap an IR fn as a host callable that enforces its declared arity and
@@ -2250,33 +2241,34 @@
       (arity-checked-0 (compile-ir-fn f false) caps)
 
       (and (not variadic?) (= fixed 1))
-      (let [int-fc (compile-ir-fn f true)
-            cf     (->CompiledFn f fixed false int-fc (atom nil))]
-        (arity-checked-1 int-fc cf caps))
+      (let [int-fc   (compile-ir-fn f true)
+            boxed-fc (compile-ir-fn f false)]
+        (arity-checked-1 int-fc boxed-fc caps))
 
       (and (not variadic?) (= fixed 2))
-      (let [int-fc (compile-ir-fn f true)
-            cf     (->CompiledFn f fixed false int-fc (atom nil))]
-        (arity-checked-2 int-fc cf caps))
+      (let [int-fc   (compile-ir-fn f true)
+            boxed-fc (compile-ir-fn f false)]
+        (arity-checked-2 int-fc boxed-fc caps))
 
       (and (not variadic?) (= fixed 3))
-      (let [int-fc (compile-ir-fn f true)
-            cf     (->CompiledFn f fixed false int-fc (atom nil))]
-        (arity-checked-3 int-fc cf caps))
+      (let [int-fc   (compile-ir-fn f true)
+            boxed-fc (compile-ir-fn f false)]
+        (arity-checked-3 int-fc boxed-fc caps))
 
       :else
-      (let [fc (compile-ir-fn f false)
-            raw (if variadic?
-                  (fn [& as]
-                    (let [as (vec as) n (count as)]
-                      (when (< n fixed) (arity-error f n fixed "at least "))
-                      (run-fc-vec fc
-                                  (conj (vec (take fixed as)) (seq (drop fixed as)))
-                                  caps)))
-                  (fn [& as]
-                    (let [as (vec as) n (count as)]
-                      (when (not= n fixed) (arity-error f n fixed ""))
-                      (run-fc-vec fc as caps))))]
+      (let [fc    (compile-ir-fn f false)
+            fname (ir/fn-name f)
+            raw   (if variadic?
+                    (fn [& as]
+                      (let [as (vec as) n (count as)]
+                        (when (< n fixed) (arity-error fname n fixed "at least "))
+                        (run-fc-vec fc
+                                    (conj (vec (take fixed as)) (seq (drop fixed as)))
+                                    caps)))
+                    (fn [& as]
+                      (let [as (vec as) n (count as)]
+                        (when (not= n fixed) (arity-error fname n fixed ""))
+                        (run-fc-vec fc as caps))))]
         (with-arity raw fixed variadic?)))))
 
 (defn make-invoker
