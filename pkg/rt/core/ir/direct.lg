@@ -2156,13 +2156,13 @@
                              (= op 11) (>= va vb)
                              (= op 12) (= va vb)
                              (= op 31) (< va b)
-                             :else     (<= va b))
-                npc    (if taken? (inc pc) c)
-                nsteps (if (and (not taken?) (<= c pc))
-                         (do (when (> steps max-steps) (budget-exceeded!))
-                             (inc steps))
-                         steps)]
-            (recur npc r0 r1 r2 r3 r4 r5 r6 r7 nsteps))
+                             :else     (<= va b))]
+            (if taken?
+              (recur (inc pc) r0 r1 r2 r3 r4 r5 r6 r7 steps)
+              (if (<= c pc)
+                (do (when (> steps max-steps) (budget-exceeded!))
+                    (recur c r0 r1 r2 r3 r4 r5 r6 r7 (inc steps)))
+                (recur c r0 r1 r2 r3 r4 r5 r6 r7 steps))))
 
           :else
           (let [vb  (cond (= b 0) r0 (= b 1) r1 (= b 2) r2 (= b 3) r3
@@ -2344,43 +2344,44 @@
             (recur c base fp steps))
 
           :else
-          (do (illegal-leaf-op! op) 0))))))
+          (do (illegal-leaf-op! op)
+              (recur (inc pc) base fp steps)))))))
 
-(defn- run-fc-selfrec-1i-pooled [fc st ^long x0 self-fn]
+(defn- run-fc-selfrec-1i-pooled [fc st ^long x0 self-fn ^long max-steps]
   (let [ivals (. st ivals)
         _     (aset ivals 0 x0)
         res   (run-selfrec-int (. fc code) (. fc iconsts) ivals (. st frames)
-                               (. fc frame-stride) self-fn *max-steps*)]
+                               (. fc frame-stride) self-fn max-steps)]
     (checkin-stack! st)
     res))
 
-(defn- run-fc-selfrec-1i [fc ^long x0 self-fn]
-  (run-fc-selfrec-1i-pooled fc (checkout-stack!) x0 self-fn))
+(defn- run-fc-selfrec-1i [fc ^long x0 self-fn ^long max-steps]
+  (run-fc-selfrec-1i-pooled fc (checkout-stack!) x0 self-fn max-steps))
 
-(defn- run-fc-selfrec-2ii-pooled [fc st ^long x0 ^long x1 self-fn]
+(defn- run-fc-selfrec-2ii-pooled [fc st ^long x0 ^long x1 self-fn ^long max-steps]
   (let [ivals (. st ivals)
         _     (aset ivals 0 x0)
         _     (aset ivals 1 x1)
         res   (run-selfrec-int (. fc code) (. fc iconsts) ivals (. st frames)
-                               (. fc frame-stride) self-fn *max-steps*)]
+                               (. fc frame-stride) self-fn max-steps)]
     (checkin-stack! st)
     res))
 
-(defn- run-fc-selfrec-2ii [fc ^long x0 ^long x1 self-fn]
-  (run-fc-selfrec-2ii-pooled fc (checkout-stack!) x0 x1 self-fn))
+(defn- run-fc-selfrec-2ii [fc ^long x0 ^long x1 self-fn ^long max-steps]
+  (run-fc-selfrec-2ii-pooled fc (checkout-stack!) x0 x1 self-fn max-steps))
 
-(defn- run-fc-selfrec-3iii-pooled [fc st ^long x0 ^long x1 ^long x2 self-fn]
+(defn- run-fc-selfrec-3iii-pooled [fc st ^long x0 ^long x1 ^long x2 self-fn ^long max-steps]
   (let [ivals (. st ivals)
         _     (aset ivals 0 x0)
         _     (aset ivals 1 x1)
         _     (aset ivals 2 x2)
         res   (run-selfrec-int (. fc code) (. fc iconsts) ivals (. st frames)
-                               (. fc frame-stride) self-fn *max-steps*)]
+                               (. fc frame-stride) self-fn max-steps)]
     (checkin-stack! st)
     res))
 
-(defn- run-fc-selfrec-3iii [fc ^long x0 ^long x1 ^long x2 self-fn]
-  (run-fc-selfrec-3iii-pooled fc (checkout-stack!) x0 x1 x2 self-fn))
+(defn- run-fc-selfrec-3iii [fc ^long x0 ^long x1 ^long x2 self-fn ^long max-steps]
+  (run-fc-selfrec-3iii-pooled fc (checkout-stack!) x0 x1 x2 self-fn max-steps))
 
 (defn eval-closed
   "Execute IR function f against args with captured environment `closed`."
@@ -2426,7 +2427,7 @@
                       (if (int? x0)
                         (let [me @self-at]
                           (if (identical? (deref svar) me)
-                            (run-fc-selfrec-1i int-fc x0 me)
+                            (run-fc-selfrec-1i int-fc x0 me *max-steps*)
                             (run-fc-1i int-fc x0 caps me)))
                         (run-fc-1v boxed-fc x0 caps)))]
         (reset! self-at inv)
@@ -2469,7 +2470,7 @@
                       (if (and (int? x0) (int? x1))
                         (let [me @self-at]
                           (if (identical? (deref svar) me)
-                            (run-fc-selfrec-2ii int-fc x0 x1 me)
+                            (run-fc-selfrec-2ii int-fc x0 x1 me *max-steps*)
                             (run-fc-2ii int-fc x0 x1 caps me)))
                         (run-fc-2vv boxed-fc x0 x1 caps)))]
         (reset! self-at inv)
@@ -2512,7 +2513,7 @@
                       (if (and (int? x0) (int? x1) (int? x2))
                         (let [me @self-at]
                           (if (identical? (deref svar) me)
-                            (run-fc-selfrec-3iii int-fc x0 x1 x2 me)
+                            (run-fc-selfrec-3iii int-fc x0 x1 x2 me *max-steps*)
                             (run-fc-3iii int-fc x0 x1 x2 caps me)))
                         (run-fc-3vvv boxed-fc x0 x1 x2 caps)))]
         (reset! self-at inv)

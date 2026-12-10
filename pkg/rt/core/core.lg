@@ -1235,7 +1235,7 @@
         (if (fn? result)
           (do
             (ir-direct-count! :direct)
-            (swap! state (fn [s] (assoc s :promoted result)))
+            (reset! state result)
             (alter-var-root var-obj (fn [_] result))
             result)
           (throw (ex-info (str "ir-direct: defn " bare-name
@@ -1243,23 +1243,30 @@
                                (pr-str result))
                           {:fn :ir-direct :type (type result) :value result})))))))
 
+(defn- tier-select-fn [state var-obj def-ns whole-form tier0 threshold]
+  (let [cur (deref state)]
+    (if (fn? cur)
+      cur
+      (let [next-v (swap! state (fn [v] (if (fn? v) v (inc v))))]
+        (if (fn? next-v)
+          next-v
+          (if (>= next-v threshold)
+            (tier-promote-defn! state var-obj def-ns whole-form)
+            tier0))))))
+
 (defn make-tiered-defn [var-obj def-ns whole-form tier0 threshold]
-  (let [state (atom {:calls 0 :promoted nil})]
-    (fn [& args]
-      (let [p (:promoted (deref state))]
-        (if p
-          (apply p args)
-          (let [next-s (swap! state
-                              (fn [s]
-                                (if (:promoted s)
-                                  s
-                                  (assoc s :calls (inc (:calls s))))))
-                p2     (:promoted next-s)]
-            (if p2
-              (apply p2 args)
-              (if (>= (:calls next-s) threshold)
-                (apply (tier-promote-defn! state var-obj def-ns whole-form) args)
-                (apply tier0 args)))))))))
+  (let [state (atom 0)]
+    (fn
+      ([]
+       ((tier-select-fn state var-obj def-ns whole-form tier0 threshold)))
+      ([a]
+       ((tier-select-fn state var-obj def-ns whole-form tier0 threshold) a))
+      ([a b]
+       ((tier-select-fn state var-obj def-ns whole-form tier0 threshold) a b))
+      ([a b c]
+       ((tier-select-fn state var-obj def-ns whole-form tier0 threshold) a b c))
+      ([a b c & more]
+       (apply (tier-select-fn state var-obj def-ns whole-form tier0 threshold) a b c more)))))
 
 ;; Bound by the compiler (and macroexpand) to the whole macro call form for
 ;; the duration of one expander invocation. defmacro exposes it as &form.
