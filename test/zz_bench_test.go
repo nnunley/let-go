@@ -249,6 +249,12 @@ func suiteIRMode() bool {
 	return v == "1" || v == "true"
 }
 
+// suiteIRDirectMode reports whether LG_SUITE_IR=direct selects the pure-Lisp
+// ir.direct execution engine.
+func suiteIRDirectMode() bool {
+	return os.Getenv("LG_SUITE_IR") == "direct"
+}
+
 func runSuiteOnce(b *testing.B, files []string, counters *benchCounters) {
 	origLoader := rt.GetNSLoader()
 	defer rt.SetNSLoader(origLoader)
@@ -422,7 +428,7 @@ func runCompatTestBench(c *vm.Consts, filename string, counters *benchCounters) 
 			return
 		case <-ticker.C:
 			runtime.GC()
-			if currentAlloc()-baseAlloc > memLimitBytes {
+			if cur := currentAlloc(); cur > baseAlloc && cur-baseAlloc > memLimitBytes {
 				runtime.GC()
 				counters.skipMem.Add(1)
 				return

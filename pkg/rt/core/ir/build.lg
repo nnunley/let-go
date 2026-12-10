@@ -709,7 +709,7 @@
       (zero? (count args))
       (build-call form ctx)
       ;; Unary: (- x) → (sub 0 x); (/ x) → (div 1 x) [reciprocal];
-      ;; (+ x), (* x), comparisons → identity.
+      ;; (+ x), (* x) → identity; 1-arity comparisons (< x), (<= x), (> x), (>= x), (= x) → true.
       (= 1 (count args))
       (cond
         (= op-kw :sub)
@@ -718,6 +718,8 @@
         (= op-kw :div)
         (let [one-id (add-inst! ctx (ctx-block ctx) :const [] 1)]
           (add-inst! ctx (ctx-block ctx) :div [one-id (nth args 0)] nil))
+        (contains? comparison-ops op-kw)
+        (add-inst! ctx (ctx-block ctx) :const [] true)
         :else (nth args 0))
       (= 2 (count args))
       (add-inst! ctx (ctx-block ctx) op-kw args nil)

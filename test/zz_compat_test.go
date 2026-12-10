@@ -111,7 +111,35 @@ func TestClojureTestSuite(t *testing.T) {
 	// assertions broke. Honoring the same env var here gets named per-file
 	// subtests and the assertion text, which is what makes an IR regression
 	// diagnosable rather than merely countable.
-	if suiteIRMode() {
+	if suiteIRDirectMode() {
+		irCtx := compiler.NewCompiler(bootstrapConsts, coreNS)
+		if _, _, err := irCtx.CompileMultiple(strings.NewReader(`
+			(require 'ir.passes.pipeline 'ir.direct)
+			(reset! *ir-direct-counts* {:direct 0 :fallback 0})
+			(set! *ir-direct* true)
+			(def ^:private __orig-test-deftest__ @#'test/deftest)
+			(in-ns 'test)
+			(defmacro deftest [name & body]
+			  (when *load-tests*
+			    (let [body-sym (gensym (str name "__body"))]
+			      ` + "`" + `(do (defn ~body-sym [] ~@body)
+			           (def ~name (fn [] (test-var (var ~name))))
+			           (alter-meta! (var ~name) assoc :test ~body-sym)))))
+			(in-ns 'core)
+		`)); err != nil {
+			t.Fatal("enable *ir-direct*:", err)
+		}
+		defer func() {
+			reset := compiler.NewCompiler(bootstrapConsts, coreNS)
+			if _, _, err := reset.CompileMultiple(strings.NewReader(`
+				(set! *ir-direct* false)
+				(alter-var-root #'test/deftest (constantly __orig-test-deftest__))
+			`)); err != nil {
+				t.Errorf("failed to reset *ir-direct* / test/deftest — later tests in this package "+
+					"may run with IR-direct still enabled: %v", err)
+			}
+		}()
+	} else if suiteIRMode() {
 		irCtx := compiler.NewCompiler(bootstrapConsts, coreNS)
 		if _, _, err := irCtx.CompileMultiple(strings.NewReader(
 			"(require 'ir.passes.pipeline)\n(set! *ir-compile* true)",
@@ -157,6 +185,13 @@ func TestClojureTestSuite(t *testing.T) {
 	}
 
 	t.Logf("TOTALS: %s", totals.summary())
+	if suiteIRDirectMode() {
+		if v := rt.LookupVar(rt.NameCoreNS, "*ir-direct-counts*"); v != nil {
+			if ref, ok := vm.AsRef(v.Deref()); ok {
+				t.Logf("ir-direct-counts: %v", ref.Deref())
+			}
+		}
+	}
 }
 
 // compatTestResult carries the outcome of a single compat test back from its goroutine.
@@ -339,7 +374,7 @@ func runCompatTest(t *testing.T, filename string, totals *suiteCounters) {
 			// temporary allocations from legitimate bounded tests don't look
 			// like retained heap.
 			runtime.GC()
-			if currentAlloc()-baseAlloc > memLimitBytes {
+			if cur := currentAlloc(); cur > baseAlloc && cur-baseAlloc > memLimitBytes {
 				totals.addSkip("runtime")
 				runtime.GC() // try to reclaim before moving on
 				t.Skipf("memory limit exceeded (>%dMB growth)", memLimitBytes/1024/1024)

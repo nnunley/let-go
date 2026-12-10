@@ -97,3 +97,89 @@ func TestDirectExecEdgeCases(t *testing.T) {
 		t.Fatalf("d-tak(12 6 0) = %v (%T), want 1", v, v)
 	}
 }
+
+// TestDirectExecJankCompatRegressions covers the 4 correctness/perf buckets
+// surfaced when running jank-lang/clojure-test-suite through *ir-direct*:
+// (1) dynamic bindings inside future/bound-fn* & try/finally cleanup on throw,
+// (2) 1-arity comparison ops returning true, (3) non-aliasing const-pool dedup
+// for nil / '() / [], and (4) :multi-fn-template named self-recursive fns plus
+// precompiled closure templates avoiding runtime compilation latency inside try.
+func TestDirectExecJankCompatRegressions(t *testing.T) {
+	ensureLoader()
+
+	// 1a. Dynamic binding propagation across future and bound-fn* via deref.
+	v := runLispExpr(t, `
+      (require 'ir.passes.pipeline 'ir.direct)
+      (def ^:dynamic *d-dyn* :root)
+      (binding [*ir-direct* true]
+        (eval (quote (defn d-read-dyn [] *d-dyn*)))
+        (eval (quote (defn d-bound-star [] (bound-fn* d-read-dyn))))
+        (eval (quote (defn d-future-dyn [] (future (d-read-dyn))))))
+      (binding [*d-dyn* :bound]
+        (let [bf (d-bound-star)
+              fut (d-future-dyn)]
+          [(bf) @fut]))`)
+	if v.String() != "[:bound :bound]" {
+		t.Fatalf("dynamic binding propagation = %v, want [:bound :bound]", v)
+	}
+
+	// 1b. OP_TRY runs finally even when try throws without a catch clause.
+	v = runLispExpr(t, `
+      (require 'ir.passes.pipeline 'ir.direct)
+      (def ^:dynamic *d-leak* :clean)
+      (binding [*ir-direct* true]
+        (eval (quote (defn d-throw-in-binding []
+                       (try
+                         (binding [*d-leak* :dirty]
+                           (throw (ex-info "boom" {})))
+                         (catch ExceptionInfo _ :caught))))))
+      [(d-throw-in-binding) *d-leak*]`)
+	if v.String() != "[:caught :clean]" {
+		t.Fatalf("OP_TRY finally on uncaught throw = %v, want [:caught :clean]", v)
+	}
+
+	// 2. 1-arity comparison ops return true while evaluating their argument once.
+	v = runLispExpr(t, `
+      (require 'ir.passes.pipeline 'ir.direct)
+      (binding [*ir-direct* true]
+        (eval (quote (defn d-cmp1 [a]
+                       (let [fx (fn [x] (swap! a inc) x)]
+                         [(< (fx 1)) (<= (fx 2)) (> (fx 3)) (>= (fx 4)) (= (fx 5)) @a])))))
+      (d-cmp1 (atom 0))`)
+	if v.String() != "[true true true true true 5]" {
+		t.Fatalf("1-arity comparisons = %v, want [true true true true true 5]", v)
+	}
+
+	// 3. Constant pool never aliases nil, '(), and [].
+	v = runLispExpr(t, `
+      (require 'ir.passes.pipeline 'ir.direct)
+      (binding [*ir-direct* true]
+        (eval (quote (defn d-empty-consts []
+                       [(identical? nil '())
+                        (= nil '())
+                        (when-not '() :bad)
+                        (list? '())
+                        (vector? [])]))))
+      (d-empty-consts)`)
+	if v.String() != "[false false nil true true]" {
+		t.Fatalf("empty const pool isolation = %v, want [false false nil true true]", v)
+	}
+
+	// 4. Named self-recursive fn (:multi-fn-template) + future realized? inside try.
+	v = runLispExpr(t, `
+      (require 'ir.passes.pipeline 'ir.direct)
+      (binding [*ir-direct* true]
+        (eval (quote (defn d-named-fn-and-future [base]
+                       (let [s (fn s
+                                 ([n] (s n base))
+                                 ([n acc] (if (<= n 0) acc (recur (- n 1) (+ acc n)))))
+                             r (try
+                                 (let [f (future (sleep 50) :done)]
+                                   [(realized? f) @f (realized? f)])
+                                 (catch ExceptionInfo _ :err))]
+                         [(s 5) r])))))
+      (d-named-fn-and-future 100)`)
+	if v.String() != "[115 [false :done true]]" {
+		t.Fatalf("multi-fn-template + future try = %v, want [115 [false :done true]]", v)
+	}
+}

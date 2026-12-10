@@ -2580,9 +2580,12 @@ func installLangNS() {
 	// (register-host-class! "java.util.Map" value) — make a bare class symbol
 	// resolve to value (typically a let-go type) when used as a value.
 
-	deref, _ := vm.NativeFnType.Wrap(func(vs []vm.Value) (vm.Value, error) {
+	deref := vm.NewCtxNativeFn("deref", func(ec *vm.ExecContext, vs []vm.Value) (vm.Value, error) {
 		switch len(vs) {
 		case 1:
+			if v, ok := vs[0].(*vm.Var); ok {
+				return ec.Deref(v), nil
+			}
 			ref, ok := vm.AsRef(vs[0])
 			if !ok {
 				return vm.NIL, fmt.Errorf("deref expected Reference")

@@ -2660,26 +2660,26 @@ func _adapt_Nth3_arity3(vs []vm.Value) (vm.Value, error) {
 	return r, nil
 }
 
-func _adapt_Deref(vs []vm.Value) (vm.Value, error) {
+func _adapt_Deref(ec *vm.ExecContext, vs []vm.Value) (vm.Value, error) {
 	switch len(vs) {
 	case 1:
-		return _adapt_Deref_arity1(vs)
+		return _adapt_Deref_arity1(ec, vs)
 	case 3:
-		return _adapt_Deref3_arity3(vs)
+		return _adapt_Deref3_arity3(ec, vs)
 	}
 	return vm.NIL, fmt.Errorf("wrong number of args (%d)", len(vs))
 }
 
-func _adapt_Deref_arity1(vs []vm.Value) (vm.Value, error) {
+func _adapt_Deref_arity1(ec *vm.ExecContext, vs []vm.Value) (vm.Value, error) {
 	a0 := vs[0]
-	r, err := Deref(a0)
+	r, err := Deref(ec, a0)
 	if err != nil {
 		return vm.NIL, err
 	}
 	return r, nil
 }
 
-func _adapt_Deref3_arity3(vs []vm.Value) (vm.Value, error) {
+func _adapt_Deref3_arity3(ec *vm.ExecContext, vs []vm.Value) (vm.Value, error) {
 	a0 := vs[0]
 	a1, ok := vs[1].(vm.Int)
 	if !ok {
@@ -2687,6 +2687,7 @@ func _adapt_Deref3_arity3(vs []vm.Value) (vm.Value, error) {
 	}
 	a2 := vs[2]
 	r, err := Deref3(a0, int64(a1), a2)
+	_ = ec
 	if err != nil {
 		return vm.NIL, err
 	}
@@ -3081,7 +3082,7 @@ func RegisterGeneratedPrimitives() {
 			"subs@3":                   {GoIdent: "Subs3", LgName: "subs", Arity: 3, ParamSpecs: []string{"string", "int64", "int64"}, ResultSpec: "string", NeedsError: true},
 			"nth@2":                    {GoIdent: "Nth", LgName: "nth", Arity: 2, ParamSpecs: []string{"vm.Value", "int64"}, ResultSpec: "vm.Value", NeedsError: true},
 			"nth@3":                    {GoIdent: "Nth3", LgName: "nth", Arity: 3, ParamSpecs: []string{"vm.Value", "int64", "vm.Value"}, ResultSpec: "vm.Value", NeedsError: true},
-			"deref@1":                  {GoIdent: "Deref", LgName: "deref", Arity: 1, ParamSpecs: []string{"vm.Value"}, ResultSpec: "vm.Value", NeedsError: true},
+			"deref@1":                  {GoIdent: "Deref", LgName: "deref", Arity: 1, ParamSpecs: []string{"vm.Value"}, ResultSpec: "vm.Value", NeedsError: true, NeedsEC: true},
 			"deref@3":                  {GoIdent: "Deref3", LgName: "deref", Arity: 3, ParamSpecs: []string{"vm.Value", "int64", "vm.Value"}, ResultSpec: "vm.Value", NeedsError: true},
 			"str":                      {GoIdent: "Str", LgName: "str", Arity: -1, Variadic: true, ParamSpecs: []string{}, ResultSpec: "string", NeedsError: true},
 			"get@2":                    {GoIdent: "Get", LgName: "get", Arity: 2, ParamSpecs: []string{"vm.Value", "vm.Value"}, ResultSpec: "vm.Value", NeedsError: true},
@@ -3564,8 +3565,7 @@ func RegisterGeneratedPrimitives() {
 		defGeneratedPrimitive(ns, "clojure.core", "subs", fn231)
 		fn232, _ := vm.NativeFnType.Wrap(func(vs []vm.Value) (vm.Value, error) { return _adapt_Nth(vs) })
 		defGeneratedPrimitive(ns, "clojure.core", "nth", fn232)
-		fn233, _ := vm.NativeFnType.Wrap(func(vs []vm.Value) (vm.Value, error) { return _adapt_Deref(vs) })
-		defGeneratedPrimitive(ns, "clojure.core", "deref", fn233)
+		defGeneratedPrimitive(ns, "clojure.core", "deref", vm.NewCtxNativeFn("deref", _adapt_Deref))
 		fn234, _ := vm.NativeFnType.Wrap(func(vs []vm.Value) (vm.Value, error) { return _adapt_Str(vs) })
 		defGeneratedPrimitive(ns, "clojure.core", "str", fn234)
 		fn235, _ := vm.NativeFnType.Wrap(func(vs []vm.Value) (vm.Value, error) { return _adapt_Get(vs) })

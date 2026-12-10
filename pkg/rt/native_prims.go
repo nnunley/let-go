@@ -286,7 +286,10 @@ func Nth3(coll vm.Value, i int64, notFound vm.Value) (vm.Value, error) {
 //
 //lg:native
 //lg:name deref
-func Deref(ref vm.Value) (vm.Value, error) {
+func Deref(ec *vm.ExecContext, ref vm.Value) (vm.Value, error) {
+	if v, ok := ref.(*vm.Var); ok {
+		return ec.Deref(v), nil
+	}
 	r, ok := vm.AsRef(ref)
 	if !ok {
 		return vm.NIL, fmt.Errorf("deref expected Reference")

@@ -168,28 +168,40 @@
 (deftype RegStack [^objects vals ^longs ivals ^longs frames])
 
 (declare compile-ir-fn)
+(declare precompile-template)
+(declare instantiate-compiled-template)
 (declare arity-checked)
 
 ;; --- Closure / template support ----------------------------------------
 
+(defn- compiled-template? [v]
+  (and (map? v)
+       (or (= :compiled-template (:kind v))
+           (= :compiled-multi-template (:kind v)))))
+
 (defn- template? [v]
-  (and (map? v) (= :fn-template (:kind v))))
+  (and (map? v)
+       (or (= :fn-template (:kind v))
+           (= :multi-fn-template (:kind v))
+           (= :compiled-template (:kind v))
+           (= :compiled-multi-template (:kind v)))))
 
 (defn- ir-closure
   "Wrap an IR template + captured values as a host-callable fn with metadata
    so subsequent :push-closed insts can extend the capture vector."
   [tmpl caps]
-  (with-meta (arity-checked (:fn tmpl) caps)
-             {:ir-template tmpl :ir-captures caps}))
+  (let [ct (if (compiled-template? tmpl) tmpl (precompile-template tmpl))]
+    (with-meta (instantiate-compiled-template ct caps)
+               {:ir-template ct :ir-captures caps})))
 
 (defn- invoke-fn-0 [callee]
   (if (template? callee)
-    ((arity-checked (:fn callee) []))
+    ((instantiate-compiled-template callee []))
     (callee)))
 
 (defn- invoke-fn-1 [callee a0]
   (if (template? callee)
-    ((arity-checked (:fn callee) []) a0)
+    ((instantiate-compiled-template callee []) a0)
     (callee a0)))
 
 ;; --- Stack pool & low-level typed array helpers ------------------------
@@ -293,7 +305,7 @@
                                  (aget vals s))]
                          (recur (inc i) (conj out v)))))
             callee (aget vals dc)]
-        (aset vals da (apply (if (template? callee) (arity-checked (:fn callee) []) callee) argv)))
+        (aset vals da (apply (if (template? callee) (instantiate-compiled-template callee []) callee) argv)))
       (= op 73)
       (let [var-obj (aget vals db)
             val     (aget vals dc)]
@@ -321,14 +333,13 @@
             handler-fn  (when (some? handler-s) (aget vals (+ base (int handler-s))))
             finally-fn  (when (some? finally-s) (aget vals (+ base (int finally-s))))
             res         (try
-                          (let [r (invoke-fn-0 body-fn)]
-                            (when finally-fn (invoke-fn-0 finally-fn))
-                            r)
+                          (invoke-fn-0 body-fn)
                           (catch e
-                            (when-not handler-fn (throw e))
-                            (let [r (invoke-fn-1 handler-fn e)]
-                              (when finally-fn (invoke-fn-0 finally-fn))
-                              r)))]
+                            (if handler-fn
+                              (invoke-fn-1 handler-fn e)
+                              (throw e)))
+                          (finally
+                            (when finally-fn (invoke-fn-0 finally-fn))))]
         (aset vals da res))
       (and (>= op 51) (<= op 66))
       (aset vals da (rare-binop op (aget vals db) (aget vals dc)))
@@ -1421,6 +1432,22 @@
                                rem)]
               (recur rem' (conj out save)))))))))
 
+(defn- const-dedup-key
+  "Return a collision-free dedup key for safe scalar constants, or nil to skip
+   deduplication (collections, floats/NaN, ratios, BigInts, metadata-bearing
+   symbols, etc.). Avoids nil/'()/[] map-key aliasing."
+  [v]
+  (cond
+    (nil? v)                               :ir.direct/nil
+    (boolean? v)                           [:bool v]
+    (keyword? v)                           [:kw v]
+    (and (symbol? v) (nil? (meta v)))      [:sym v]
+    (string? v)                            [:str v]
+    (char? v)                              [:char v]
+    (int? v)                               [:int v]
+    (var? v)                               [:var v]
+    :else                                  nil))
+
 (defn compile-ir-fn
   "Compile IR function `f` into a FlatCode artifact with coalesced registers."
   [f int-args?]
@@ -1479,13 +1506,14 @@
                                (swap! iconsts-map assoc v idx)
                                idx))))
         add-const!     (fn [v dedup?]
-                         (if (and dedup? (contains? @consts-dedup v))
-                           (get @consts-dedup v)
-                           (let [idx (count @consts-vec)]
-                             (swap! consts-vec conj v)
-                             (when dedup?
-                               (swap! consts-dedup assoc v idx))
-                             idx)))
+                         (let [k (when dedup? (const-dedup-key v))]
+                           (if (and (some? k) (contains? @consts-dedup k))
+                             (get @consts-dedup k)
+                             (let [idx (count @consts-vec)]
+                               (swap! consts-vec conj v)
+                               (when (some? k)
+                                 (swap! consts-dedup assoc k idx))
+                               idx))))
         insns          (atom [])
         labels         (atom {})
         tramp-seq      (atom 0)
@@ -1570,9 +1598,10 @@
                       (let [cv (ops/eval-op :const nil nil (nth (:insts @f) nid) nid)]
                         (reset! v-used? true)
                         (if (template? cv)
-                          (if (contains? closure-tmpl-nids nid)
-                            (emit! OP_CONST_V dst (add-const! cv false) 0)
-                            (emit! OP_CONST_V dst (add-const! (ir-closure cv []) false) 0))
+                          (let [ct (precompile-template cv)]
+                            (if (contains? closure-tmpl-nids nid)
+                              (emit! OP_CONST_V dst (add-const! ct false) 0)
+                              (emit! OP_CONST_V dst (add-const! (ir-closure ct []) false) 0)))
                           (emit! OP_CONST_V dst (add-const! cv true) 0))))
 
                     (= op :load-var)
@@ -2229,47 +2258,88 @@
           (run-fc-3iii int-fc x0 x1 x2 caps nil)
           (run-fc-3vvv boxed-fc x0 x1 x2 caps))))))
 
-(defn arity-checked
-  "Wrap an IR fn as a host callable that enforces its declared arity and
-   pre-compiles flat instruction arrays once at creation time."
-  [f caps]
+(defn- precompile-ir-fn [f]
   (let [arity     (ir/fn-arity f)
         variadic? (ir/fn-variadic? f)
         fixed     (if variadic? (dec arity) arity)]
     (cond
       (and (not variadic?) (= fixed 0))
-      (arity-checked-0 (compile-ir-fn f false) caps)
+      {:kind :compiled-template :fixed 0 :variadic? false
+       :boxed-fc (compile-ir-fn f false)}
 
-      (and (not variadic?) (= fixed 1))
-      (let [int-fc   (compile-ir-fn f true)
-            boxed-fc (compile-ir-fn f false)]
-        (arity-checked-1 int-fc boxed-fc caps))
-
-      (and (not variadic?) (= fixed 2))
-      (let [int-fc   (compile-ir-fn f true)
-            boxed-fc (compile-ir-fn f false)]
-        (arity-checked-2 int-fc boxed-fc caps))
-
-      (and (not variadic?) (= fixed 3))
-      (let [int-fc   (compile-ir-fn f true)
-            boxed-fc (compile-ir-fn f false)]
-        (arity-checked-3 int-fc boxed-fc caps))
+      (and (not variadic?) (or (= fixed 1) (= fixed 2) (= fixed 3)))
+      {:kind :compiled-template :fixed fixed :variadic? false
+       :int-fc   (compile-ir-fn f true)
+       :boxed-fc (compile-ir-fn f false)}
 
       :else
-      (let [fc    (compile-ir-fn f false)
-            fname (ir/fn-name f)
-            raw   (if variadic?
-                    (fn [& as]
-                      (let [as (vec as) n (count as)]
-                        (when (< n fixed) (arity-error fname n fixed "at least "))
-                        (run-fc-vec fc
-                                    (conj (vec (take fixed as)) (seq (drop fixed as)))
-                                    caps)))
-                    (fn [& as]
-                      (let [as (vec as) n (count as)]
-                        (when (not= n fixed) (arity-error fname n fixed ""))
-                        (run-fc-vec fc as caps))))]
-        (with-arity raw fixed variadic?)))))
+      {:kind :compiled-template :fixed fixed :variadic? variadic?
+       :boxed-fc (compile-ir-fn f false)
+       :fname    (ir/fn-name f)})))
+
+(defn- precompile-template [tmpl]
+  (cond
+    (= :fn-template (:kind tmpl))
+    (precompile-ir-fn (:fn tmpl))
+
+    (= :multi-fn-template (:kind tmpl))
+    {:kind :compiled-multi-template
+     :fns  (mapv precompile-template (:fns tmpl))}
+
+    (compiled-template? tmpl)
+    tmpl
+
+    :else
+    (throw (ex-info "ir.direct: expected fn template" {:value tmpl}))))
+
+(defn- instantiate-compiled-template [ct caps]
+  (cond
+    (= :compiled-template (:kind ct))
+    (let [fixed     (:fixed ct)
+          variadic? (:variadic? ct)]
+      (cond
+        (and (not variadic?) (= fixed 0))
+        (arity-checked-0 (:boxed-fc ct) caps)
+
+        (and (not variadic?) (= fixed 1))
+        (arity-checked-1 (:int-fc ct) (:boxed-fc ct) caps)
+
+        (and (not variadic?) (= fixed 2))
+        (arity-checked-2 (:int-fc ct) (:boxed-fc ct) caps)
+
+        (and (not variadic?) (= fixed 3))
+        (arity-checked-3 (:int-fc ct) (:boxed-fc ct) caps)
+
+        :else
+        (let [fc    (:boxed-fc ct)
+              fname (:fname ct)
+              raw   (if variadic?
+                      (fn [& as]
+                        (let [as (vec as) n (count as)]
+                          (when (< n fixed) (arity-error fname n fixed "at least "))
+                          (run-fc-vec fc
+                                      (conj (vec (take fixed as)) (seq (drop fixed as)))
+                                      caps)))
+                      (fn [& as]
+                        (let [as (vec as) n (count as)]
+                          (when (not= n fixed) (arity-error fname n fixed ""))
+                          (run-fc-vec fc as caps))))]
+          (with-arity raw fixed variadic?))))
+
+    (= :compiled-multi-template (:kind ct))
+    (let [fn-vals (mapv (fn [sub] (instantiate-compiled-template sub caps)) (:fns ct))]
+      (if (= 1 (count fn-vals))
+        (nth fn-vals 0)
+        (make-multi-arity (apply list fn-vals))))
+
+    :else
+    (instantiate-compiled-template (precompile-template ct) caps)))
+
+(defn arity-checked
+  "Wrap an IR fn as a host callable that enforces its declared arity and
+   pre-compiles flat instruction arrays once at creation time."
+  [f caps]
+  (instantiate-compiled-template (precompile-ir-fn f) caps))
 
 (defn make-invoker
   "Wrap an IR function as a compiled callable for *ir-direct* defns."
