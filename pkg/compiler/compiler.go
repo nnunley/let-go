@@ -80,6 +80,7 @@ type Context struct {
 	taggedReaders      *TaggedReaderRegistry
 	dataReaderResolver taggedDataReaderResolver
 	execContext        *vm.ExecContext
+	formSource         *vm.FormSourceMap
 }
 
 func NewCompiler(consts *vm.Consts, ns *vm.Namespace) *Context {
@@ -197,10 +198,41 @@ func (c *Context) SetCurrentNS(ns *vm.Namespace) {
 	rt.CurrentNS.SetRoot(ns)
 }
 
+func (c *Context) formSourceGet(form vm.Value) *vm.SourceInfo {
+	if c.formSource != nil {
+		if info := c.formSource.Get(form); info != nil {
+			return info
+		}
+	}
+	return vm.FormSource.Get(form)
+}
+
+func (c *Context) formSourceSet(form vm.Value, info vm.SourceInfo) {
+	if c.formSource != nil {
+		c.formSource.Set(form, info)
+		return
+	}
+	vm.FormSource.Set(form, info)
+}
+
+func (c *Context) attachFormSourceScope() (*vm.FormSourceMap, func()) {
+	scope := vm.NewScopedFormSourceMap()
+	prev := c.formSource
+	c.formSource = scope
+	detach := vm.FormSource.AttachScope(scope)
+	return scope, func() {
+		detach()
+		c.formSource = prev
+	}
+}
+
 func (c *Context) Compile(s string) (chunk *vm.CodeChunk, err error) {
 	defer vm.RecoverPanic(&err)
+	scope, cleanupFS := c.attachFormSourceScope()
+	defer cleanupFS()
 	vm.SourceRegistry.Register(c.source, s)
 	r := newLispReaderWithResolvers(strings.NewReader(s), c.source, c.taggedReaders, c.dataReaderResolver)
+	r.formSource = scope
 	o, err := r.Read()
 	if err != nil {
 		return nil, err
@@ -243,9 +275,12 @@ func (c *Context) compileMultiple(reader io.Reader, entry *entryFrameCall) (comp
 	if err != nil {
 		return nil, vm.NIL, err
 	}
+	scope, cleanupFS := c.attachFormSourceScope()
+	defer cleanupFS()
 	src := string(srcBytes)
 	vm.SourceRegistry.Register(c.source, src)
 	r := newLispReaderWithResolvers(strings.NewReader(src), c.source, c.taggedReaders, c.dataReaderResolver)
+	r.formSource = scope
 	chunk := vm.NewCodeChunk(c.consts)
 	ec := c.evaluationExecContext()
 	result = vm.NIL
@@ -597,10 +632,10 @@ func (c *Context) hostTargetStaticallyKnown(target vm.Value) bool {
 // compileError creates a CompileError with source info from the current form context.
 func (c *Context) compileError(msg string) *CompileError {
 	// Try the current form, then walk up the form stack via parent list
-	if info := vm.FormSource.Get(c.currentForm); info != nil {
+	if info := c.formSourceGet(c.currentForm); info != nil {
 		return NewCompileErrorWithSource(msg, info)
 	}
-	if info := vm.FormSource.Get(c.currentList); info != nil {
+	if info := c.formSourceGet(c.currentList); info != nil {
 		return NewCompileErrorWithSource(msg, info)
 	}
 	return NewCompileError(msg)
@@ -631,7 +666,7 @@ func (c *Context) compileForm(o vm.Value) error {
 	defer func() { c.currentForm = prevForm }()
 
 	// Emit source location for this form
-	if info := vm.FormSource.Get(o); info != nil {
+	if info := c.formSourceGet(o); info != nil {
 		c.chunk.AddSourceInfo(*info)
 	}
 	switch o.Type() {
@@ -837,8 +872,8 @@ func (c *Context) compileForm(o vm.Value) error {
 					vals = append(vals, s.First())
 				}
 				realized, _ := vm.ListType.Box(vals)
-				if info := vm.FormSource.Get(o); info != nil {
-					vm.FormSource.Set(realized, *info)
+				if info := c.formSourceGet(o); info != nil {
+					c.formSourceSet(realized, *info)
 				}
 				return c.compileForm(realized)
 			}
@@ -871,8 +906,8 @@ func (c *Context) compileForm(o vm.Value) error {
 				} else {
 					rewritten = args.Cons(ctor)
 				}
-				if info := vm.FormSource.Get(o); info != nil {
-					vm.FormSource.Set(rewritten, *info)
+				if info := c.formSourceGet(o); info != nil {
+					c.formSourceSet(rewritten, *info)
 				}
 				return c.compileForm(rewritten)
 			}
@@ -893,8 +928,8 @@ func (c *Context) compileForm(o vm.Value) error {
 				} else {
 					newform = nxt.Cons(member).Cons(instance).Cons(vm.Symbol("."))
 				}
-				if info := vm.FormSource.Get(o); info != nil {
-					vm.FormSource.Set(newform, *info)
+				if info := c.formSourceGet(o); info != nil {
+					c.formSourceSet(newform, *info)
 				}
 				return c.compileForm(newform)
 			}
@@ -912,8 +947,8 @@ func (c *Context) compileForm(o vm.Value) error {
 				// member is never compiled as an expression. An already-quoted
 				// member is left alone, since that is what the rewrite hands us.
 				if normalized := normalizeDotForm(lst); normalized != nil {
-					if info := vm.FormSource.Get(o); info != nil {
-						vm.FormSource.Set(normalized, *info)
+					if info := c.formSourceGet(o); info != nil {
+						c.formSourceSet(normalized, *info)
 					}
 					return c.compileForm(normalized)
 				}
@@ -932,8 +967,8 @@ func (c *Context) compileForm(o vm.Value) error {
 							target := args.First()
 							quoted := vm.EmptyList.Cons(memberRest.First()).Cons(vm.Symbol("quote"))
 							newform := vm.EmptyList.Cons(quoted).Cons(target).Cons(vm.Symbol("."))
-							if info := vm.FormSource.Get(o); info != nil {
-								vm.FormSource.Set(newform, *info)
+							if info := c.formSourceGet(o); info != nil {
+								c.formSourceSet(newform, *info)
 							}
 							if !c.hostTargetStaticallyKnown(target) {
 								rt.EmitReflectionWarningForForm(o, "host-interop", "host target type is not statically known; using dynamic member dispatch")
@@ -958,8 +993,8 @@ func (c *Context) compileForm(o vm.Value) error {
 						args = append(args, sq.First())
 					}
 					if rewritten := c.rewriteUncheckedArith(base, args); rewritten != nil {
-						if info := vm.FormSource.Get(o); info != nil {
-							vm.FormSource.Set(rewritten, *info)
+						if info := c.formSourceGet(o); info != nil {
+							c.formSourceSet(rewritten, *info)
 						}
 						return c.compileForm(rewritten)
 					}
@@ -988,8 +1023,8 @@ func (c *Context) compileForm(o vm.Value) error {
 				if err != nil {
 					return NewCompileError(fmt.Sprintf("Executing macro %s (%s) failed", fvar, fvar.(*vm.Var).Deref())).Wrap(err)
 				}
-				if info := vm.FormSource.Get(o); info != nil {
-					vm.FormSource.Set(newform, *info)
+				if info := c.formSourceGet(o); info != nil {
+					c.formSourceSet(newform, *info)
 				}
 				return c.compileForm(newform)
 			}
@@ -2018,7 +2053,11 @@ func quoteCompiler(c *Context, form vm.Value) error {
 		c.incSP(1)
 		return nil
 	}
-	n := c.constant(nxt.First())
+	quoted := nxt.First()
+	if c.formSource != nil {
+		vm.FormSource.Promote(quoted, c.formSource)
+	}
+	n := c.constant(quoted)
 	c.emitWithArg(vm.OP_LOAD_CONST, n)
 	c.incSP(1)
 	return nil
@@ -2665,7 +2704,7 @@ func defCompiler(c *Context, form vm.Value) error {
 	// expandMacro/lang.go's macroexpand-1 native). A raw `(def x v)` typed
 	// directly carries its own FormSource the same way. Forms without a
 	// recorded source (e.g. synthesized by other macros) simply add no info.
-	if info := vm.FormSource.Get(form); info != nil {
+	if info := c.formSourceGet(form); info != nil {
 		meta = assocMeta(meta, vm.Keyword("line"), vm.MakeInt(info.Line+1))
 		meta = assocMeta(meta, vm.Keyword("column"), vm.MakeInt(info.Column+1))
 		meta = assocMeta(meta, vm.Keyword("file"), vm.String(info.File))
@@ -2859,8 +2898,8 @@ func (c *Context) maybeIRCompileDefFnArg(name vm.Symbol, val vm.Value) (vm.Value
 		}
 		return nil, nil
 	}
-	if info := vm.FormSource.Get(val); info != nil {
-		vm.FormSource.Set(rewritten, *info)
+	if info := c.formSourceGet(val); info != nil {
+		c.formSourceSet(rewritten, *info)
 	}
 	return rewritten, nil
 }

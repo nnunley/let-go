@@ -8,7 +8,9 @@ package vm
 import (
 	"encoding/binary"
 	"fmt"
+	"runtime"
 	"sync"
+	"weak"
 )
 
 // SourceInfo tracks the source location of a form.
@@ -277,66 +279,280 @@ func splitLines(s string) []string {
 
 // FormSource maps form values to their source locations.
 // Used by the compiler to attach source info to bytecode.
-// Only pointer-based types (like *List) can be tracked; slice/value types
-// are not hashable and are silently ignored.
-var FormSource = &formSourceMap{m: map[any]*SourceInfo{}}
+// Only pointer-based types (*List, *Cons) are tracked via weak pointers so
+// collected forms do not pin AST nodes indefinitely.
+var FormSource = NewFormSourceMap()
 
-type formSourceMap struct {
-	mu sync.RWMutex
-	m  map[any]*SourceInfo
+// FormSourceMap maps *List and *Cons values to SourceInfo via weak pointers.
+// Global maps register runtime cleanups so dead keys are evicted on GC;
+// compile-scoped maps omit cleanups and are discarded wholesale at the end of
+// a compilation unit.
+type FormSourceMap struct {
+	mu              sync.RWMutex
+	lists           map[weak.Pointer[List]]*SourceInfo
+	cons            map[weak.Pointer[Cons]]*SourceInfo
+	scopes          []*FormSourceMap
+	registerCleanup bool
 }
 
-// Set associates a source location with a form value.
-// Only pointer-identity types can be used as keys; slice types are silently ignored.
-func (f *formSourceMap) Set(form Value, info SourceInfo) {
-	// Only store for pointer-identity types that can be used as map keys.
-	// Slice types like ArrayVector and Map (backed by slices) will panic
-	// if used as map keys, so we skip them.
-	switch form.(type) {
-	case *List, *Cons:
-		// These are pointer types, safe to use as map keys
-	default:
-		return
+// NewFormSourceMap creates a weak-pointer-backed FormSourceMap whose entries
+// automatically evict via runtime.AddCleanup when keys are collected.
+func NewFormSourceMap() *FormSourceMap {
+	return &FormSourceMap{
+		lists:           map[weak.Pointer[List]]*SourceInfo{},
+		cons:            map[weak.Pointer[Cons]]*SourceInfo{},
+		registerCleanup: true,
 	}
+}
+
+// NewScopedFormSourceMap creates a compile-scoped weak-pointer FormSourceMap
+// intended to be attached for a single compilation unit and discarded on exit.
+func NewScopedFormSourceMap() *FormSourceMap {
+	return &FormSourceMap{
+		lists: map[weak.Pointer[List]]*SourceInfo{},
+		cons:  map[weak.Pointer[Cons]]*SourceInfo{},
+	}
+}
+
+func (f *FormSourceMap) deleteList(k weak.Pointer[List]) {
 	f.mu.Lock()
-	cp := info
-	f.m[form] = &cp
+	delete(f.lists, k)
 	f.mu.Unlock()
 }
 
-// Get retrieves the source location for a form value.
-func (f *formSourceMap) Get(form Value) *SourceInfo {
+func (f *FormSourceMap) deleteCons(k weak.Pointer[Cons]) {
+	f.mu.Lock()
+	delete(f.cons, k)
+	f.mu.Unlock()
+}
+
+// Set associates a source location with a form value.
+// Only *List and *Cons values are tracked; all other types are ignored.
+func (f *FormSourceMap) Set(form Value, info SourceInfo) {
+	switch v := form.(type) {
+	case *List:
+		if v == nil {
+			return
+		}
+		wp := weak.Make(v)
+		cp := info
+		f.mu.Lock()
+		if f.lists == nil {
+			f.lists = map[weak.Pointer[List]]*SourceInfo{}
+		}
+		_, existed := f.lists[wp]
+		f.lists[wp] = &cp
+		cleanup := f.registerCleanup && !existed
+		f.mu.Unlock()
+		if cleanup {
+			runtime.AddCleanup(v, func(k weak.Pointer[List]) { f.deleteList(k) }, wp)
+		}
+	case *Cons:
+		if v == nil {
+			return
+		}
+		wp := weak.Make(v)
+		cp := info
+		f.mu.Lock()
+		if f.cons == nil {
+			f.cons = map[weak.Pointer[Cons]]*SourceInfo{}
+		}
+		_, existed := f.cons[wp]
+		f.cons[wp] = &cp
+		cleanup := f.registerCleanup && !existed
+		f.mu.Unlock()
+		if cleanup {
+			runtime.AddCleanup(v, func(k weak.Pointer[Cons]) { f.deleteCons(k) }, wp)
+		}
+	default:
+		return
+	}
+}
+
+func (f *FormSourceMap) getLocal(form Value) *SourceInfo {
+	switch v := form.(type) {
+	case *List:
+		if v == nil {
+			return nil
+		}
+		wp := weak.Make(v)
+		f.mu.RLock()
+		info := f.lists[wp]
+		f.mu.RUnlock()
+		return info
+	case *Cons:
+		if v == nil {
+			return nil
+		}
+		wp := weak.Make(v)
+		f.mu.RLock()
+		info := f.cons[wp]
+		f.mu.RUnlock()
+		return info
+	default:
+		return nil
+	}
+}
+
+// Get retrieves the source location for a form value, checking attached
+// compile scopes before the local map.
+func (f *FormSourceMap) Get(form Value) *SourceInfo {
 	switch form.(type) {
 	case *List, *Cons:
-		// pointer types we track
 	default:
 		return nil
 	}
 	f.mu.RLock()
-	info := f.m[form]
+	for i := len(f.scopes) - 1; i >= 0; i-- {
+		if info := f.scopes[i].getLocal(form); info != nil {
+			f.mu.RUnlock()
+			return info
+		}
+	}
 	f.mu.RUnlock()
-	return info
+	return f.getLocal(form)
+}
+
+// AttachScope registers s to be searched by Get during a compilation unit and
+// returns an idempotent detach closure that removes s.
+func (f *FormSourceMap) AttachScope(s *FormSourceMap) func() {
+	if s == nil {
+		return func() {}
+	}
+	f.mu.Lock()
+	f.scopes = append(f.scopes, s)
+	f.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			f.mu.Lock()
+			for i, cur := range f.scopes {
+				if cur == s {
+					f.scopes = append(f.scopes[:i], f.scopes[i+1:]...)
+					break
+				}
+			}
+			f.mu.Unlock()
+		})
+	}
+}
+
+// Promote copies source info for form and any nested *List/*Cons values from
+// src into f (typically when a quoted literal escapes a compile scope).
+func (f *FormSourceMap) Promote(form Value, src *FormSourceMap) {
+	if src == nil || form == nil || form == NIL {
+		return
+	}
+	var seenLists map[*List]struct{}
+	var seenCons map[*Cons]struct{}
+	var walk func(v Value)
+	walk = func(v Value) {
+		if v == nil || v == NIL {
+			return
+		}
+		switch x := v.(type) {
+		case *List:
+			for cur := x; cur != nil && cur != EmptyList && cur.count > 0; cur = cur.next {
+				if seenLists == nil {
+					seenLists = map[*List]struct{}{}
+				}
+				if _, seen := seenLists[cur]; seen {
+					return
+				}
+				seenLists[cur] = struct{}{}
+				if info := src.getLocal(cur); info != nil {
+					f.Set(cur, *info)
+				}
+				walk(cur.first)
+			}
+		case *Cons:
+			if seenCons == nil {
+				seenCons = map[*Cons]struct{}{}
+			}
+			if _, seen := seenCons[x]; seen {
+				return
+			}
+			seenCons[x] = struct{}{}
+			if info := src.getLocal(x); info != nil {
+				f.Set(x, *info)
+			}
+			walk(x.first)
+			walk(x.more)
+		case ArrayVector:
+			for _, el := range x {
+				walk(el)
+			}
+		case PersistentVector:
+			for seq := x.Seq(); seq != nil && seq != EmptyList; seq = seq.Next() {
+				walk(seq.First())
+			}
+		case *PersistentVector:
+			if x == nil {
+				return
+			}
+			for seq := x.Seq(); seq != nil && seq != EmptyList; seq = seq.Next() {
+				walk(seq.First())
+			}
+		case Map:
+			for k, val := range x {
+				walk(k)
+				walk(val)
+			}
+		case *PersistentMap:
+			if x == nil {
+				return
+			}
+			for seq := x.Seq(); seq != nil && seq != EmptyList; seq = seq.Next() {
+				if k, val, ok := MapEntryKV(seq.First()); ok {
+					walk(k)
+					walk(val)
+				}
+			}
+		case *SortedMap:
+			if x == nil {
+				return
+			}
+			for seq := x.Seq(); seq != nil && seq != EmptyList; seq = seq.Next() {
+				if k, val, ok := MapEntryKV(seq.First()); ok {
+					walk(k)
+					walk(val)
+				}
+			}
+		case Set:
+			for el := range x {
+				walk(el)
+			}
+		case *PersistentSet:
+			if x == nil {
+				return
+			}
+			for seq := x.Seq(); seq != nil && seq != EmptyList; seq = seq.Next() {
+				walk(seq.First())
+			}
+		case *SortedSet:
+			if x == nil {
+				return
+			}
+			for seq := x.Seq(); seq != nil && seq != EmptyList; seq = seq.Next() {
+				walk(seq.First())
+			}
+		}
+	}
+	walk(form)
 }
 
 // Len reports how many form→SourceInfo entries are currently held.
-func (f *formSourceMap) Len() int {
+func (f *FormSourceMap) Len() int {
 	f.mu.RLock()
-	n := len(f.m)
+	n := len(f.lists) + len(f.cons)
 	f.mu.RUnlock()
 	return n
 }
 
-// Reset drops all form→SourceInfo entries. This map is keyed by form
-// object identity and never evicts, so a process that compiles many
-// distinct forms over time (e.g. BenchmarkClojureTestSuite re-running
-// the whole suite per iteration) accumulates an entry — and a live
-// reference pinning the *List/*Cons form — for every form ever read.
-// Callers that re-compile in a loop should Reset between rounds to keep
-// the map (and the forms it pins) from growing unboundedly. Safe to call
-// between compiles; source info for the current compile is repopulated
-// as forms are read.
-func (f *formSourceMap) Reset() {
+// Reset drops all local form→SourceInfo entries.
+func (f *FormSourceMap) Reset() {
 	f.mu.Lock()
-	f.m = map[any]*SourceInfo{}
+	f.lists = map[weak.Pointer[List]]*SourceInfo{}
+	f.cons = map[weak.Pointer[Cons]]*SourceInfo{}
 	f.mu.Unlock()
 }

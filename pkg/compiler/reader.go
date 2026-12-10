@@ -55,6 +55,7 @@ type LispReader struct {
 	r                  *bufio.Reader
 	taggedReaders      *TaggedReaderRegistry
 	dataReaderResolver taggedDataReaderResolver
+	formSource         *vm.FormSourceMap
 
 	Tokens     []Token
 	tokenizing bool
@@ -109,6 +110,14 @@ func NewLispReaderTokenizing(r io.Reader, inputName string) *LispReader {
 		Tokens:             []Token{},
 		tokenizing:         true,
 	}
+}
+
+func (r *LispReader) setFormSource(form vm.Value, info vm.SourceInfo) {
+	if r.formSource != nil {
+		r.formSource.Set(form, info)
+		return
+	}
+	vm.FormSource.Set(form, info)
 }
 
 func (r *LispReader) openToken() {
@@ -782,7 +791,7 @@ func readList(r *LispReader, _ rune) (vm.Value, error) {
 	if err != nil {
 		return vm.NIL, err
 	}
-	vm.FormSource.Set(result.(vm.Value), vm.SourceInfo{
+	r.setFormSource(result.(vm.Value), vm.SourceInfo{
 		File: r.inputName, Line: startLine, Column: startCol,
 	})
 	return result, nil
@@ -811,7 +820,7 @@ func readVector(r *LispReader, _ rune) (vm.Value, error) {
 		ret = appendNonVoid(r, ret, form)
 	}
 	result := vm.ArrayVector(ret)
-	vm.FormSource.Set(result, vm.SourceInfo{
+	r.setFormSource(result, vm.SourceInfo{
 		File: r.inputName, Line: startLine, Column: startCol,
 	})
 	return result, nil
@@ -935,7 +944,7 @@ func readMap(r *LispReader, _ rune) (vm.Value, error) {
 		}
 	}
 	result := vm.NewArrayMap(ret)
-	vm.FormSource.Set(result, vm.SourceInfo{
+	r.setFormSource(result, vm.SourceInfo{
 		File: r.inputName, Line: startLine, Column: startCol,
 	})
 	return result, nil
@@ -1324,7 +1333,7 @@ func readShortFn(r *LispReader, _ rune) (vm.Value, error) {
 	// (meta &form) (e.g. clojure.test's try-expr) sees a nil position for
 	// any #(...) short-fn body, even though the identical form spelled
 	// (fn [] ...) instead of #(...) carries its position correctly.
-	vm.FormSource.Set(body, vm.SourceInfo{
+	r.setFormSource(body, vm.SourceInfo{
 		File: r.inputName, Line: startLine, Column: bodyCol,
 	})
 	fn, err := vm.ListType.Box([]vm.Value{
@@ -1335,7 +1344,7 @@ func readShortFn(r *LispReader, _ rune) (vm.Value, error) {
 	if err != nil {
 		return vm.NIL, NewReaderError(r, "unexpected error").Wrap(err)
 	}
-	vm.FormSource.Set(fn.(vm.Value), vm.SourceInfo{
+	r.setFormSource(fn.(vm.Value), vm.SourceInfo{
 		File: r.inputName, Line: startLine, Column: startCol,
 	})
 	return fn, nil
