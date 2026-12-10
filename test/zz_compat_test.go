@@ -188,7 +188,17 @@ func TestClojureTestSuite(t *testing.T) {
 	if suiteIRDirectMode() {
 		if v := rt.LookupVar(rt.NameCoreNS, "*ir-direct-counts*"); v != nil {
 			if ref, ok := vm.AsRef(v.Deref()); ok {
-				t.Logf("ir-direct-counts: %v", ref.Deref())
+				countsVal := ref.Deref()
+				t.Logf("ir-direct-counts: %v", countsVal)
+				if m, ok := countsVal.(*vm.PersistentMap); ok {
+					directN, _ := m.ValueAtOr(vm.Keyword("direct"), vm.MakeInt(0)).(vm.Int)
+					fallbackN, _ := m.ValueAtOr(vm.Keyword("fallback"), vm.MakeInt(0)).(vm.Int)
+					if fallbackN != 0 || (totals.files > 0 && directN == 0) {
+						t.Errorf("ir-direct unexpected counts: %v (want :direct > 0 and :fallback == 0)", countsVal)
+					}
+				} else {
+					t.Errorf("unexpected *ir-direct-counts* value %T: %v", countsVal, countsVal)
+				}
 			}
 		}
 	}

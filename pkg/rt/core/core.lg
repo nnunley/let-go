@@ -1068,14 +1068,9 @@
 ;; observes a bytecode-path lowering failure.
 (def ^:dynamic *ir-compile-strict* false)
 
-;; When true, a single-arity defn is bound to a fn that EXECUTES its IR
-;; directly (ir.direct/eval-fn) instead of being lowered to bytecode at all.
-;; The bakeoff switch: it puts identical source through the index-addressed
-;; interpreter so the two engines can be compared on the same code. Off by
-;; default and checked before *ir-compile* — this is a measurement mode, not a
-;; shipping path (direct execution is currently ~200x slower than bytecode).
-;; Falls back to bytecode on any build failure, same hybrid rule as
-;; *ir-compile*: one unbuildable defn must not abort a whole corpus.
+;; When true, defn compiles and executes through ir.direct instead of
+;; lowering to bytecode. Never silently falls back to bytecode: any failure
+;; to lower or compile for ir.direct throws immediately.
 (def ^:dynamic *ir-direct* false)
 
 ;; Direct-path census. The fallback below is SILENT — a defn that cannot lower
@@ -1122,29 +1117,29 @@
     ;; front.
     (if (or *ir-direct* *ir-compile*)
       (let [direct? *ir-direct*
+            bare    (if (and (seq? name) (= 'with-meta (first name)))
+                      (first (next name))
+                      name)
             cf-var  (resolve (if direct?
                                (quote ir.passes.pipeline/compile-form-direct)
                                (quote ir.passes.pipeline/compile-form)))]
         (when (nil? cf-var)
-          (throw (ex-info "*ir-direct*/*ir-compile* is true but ir.passes.pipeline isn't loaded; (require 'ir.passes.pipeline) first" {:fn :ir-compile-strict :type (type name) :value name})))
-        ;; HYBRID: attempt to lower this body through the IR pipeline, but fall
-        ;; back to the standard bytecode compile when the pipeline can't handle
-        ;; it (interop, unsupported forms, …). Without this, a single
-        ;; unlowerable defn aborts compilation — turning the switch into an
-        ;; all-or-nothing one that collapses over real corpora.
+          (throw (ex-info "*ir-direct*/*ir-compile* is true but ir.passes.pipeline isn't loaded; (require 'ir.passes.pipeline) first" {:fn :ir-compile-strict :type (type bare) :value bare})))
+        ;; Under *ir-compile*, fall back to bytecode unless *ir-compile-strict*
+        ;; is true. Under *ir-direct*, never fall back to bytecode: fail loudly
+        ;; on any non-callable result or pipeline error.
         (or (try
-              (let [_          (intern (deref #'*ns*) name)
+              (let [_          (intern (deref #'*ns*) bare)
                     whole-form (apply list 'defn name forms)
                     result     (cf-var whole-form (deref #'*ns*))]
                 (if direct?
-                  ;; :direct yields a callable for single-arity and a
-                  ;; *MultiArityFn for multi — both are fns, so one test
-                  ;; covers each. Anything else is a diagnostic, not a
-                  ;; lowering: fall through rather than embed a non-callable
-                  ;; in a def and defer the failure to first call.
-                  (when (fn? result)
-                    (ir-direct-count! :direct)
-                    (list 'def def-name result))
+                  (if (fn? result)
+                    (do (ir-direct-count! :direct)
+                        (list 'def def-name result))
+                    (throw (ex-info (str "ir-direct: defn " bare
+                                         " did not produce a callable fn: "
+                                         (pr-str result))
+                                    {:fn :ir-direct :type (type result) :value result})))
                   (if single?
                     ;; Single-arity: result is a lowered chunk
                     (list 'def def-name (chunk->fn arity variadic? result))
@@ -1152,24 +1147,19 @@
                     (list 'def def-name result))))
               (catch e
                 (do
-                  (when *ir-compile-verbose*
+                  (when (and (not direct?) *ir-compile-verbose*)
                     (let [error-msg (str e)]
-                      (println (str (if direct? "ir-direct: defn " "ir-compile: defn ")
-                                    name " fell back to bytecode: " error-msg))
+                      (println (str "ir-compile: defn " name
+                                    " fell back to bytecode: " error-msg))
                       (swap! *ir-compile-fallback-log* conj [name error-msg])))
-                  ;; Strict mode: refuse the silent downgrade. Rethrow naming
-                  ;; the defn, so a coverage loss is a failure you can gate on
-                  ;; rather than a bytecode-speed fn that looks compiled. Now
-                  ;; covers :direct too.
-                  (when *ir-compile-strict*
-                    (throw (ex-info (str "ir-compile-strict: defn " name
-                                         " failed to IR-compile: " e)
-                                    {:fn :ir-compile-strict :type (type name) :value name})))
+                  ;; Strict mode (or *ir-direct*): refuse silent downgrade.
+                  (when (or direct? *ir-compile-strict*)
+                    (throw (ex-info (str (if direct? "ir-direct: defn " "ir-compile-strict: defn ")
+                                         bare " failed to IR-compile: " e)
+                                    {:fn (if direct? :ir-direct :ir-compile-strict)
+                                     :type (type bare) :value bare})))
                   nil)))
-            ;; Reached on BOTH failure routes: a thrown pipeline error (caught
-            ;; above) and a non-callable result (the `when` yielding nil).
-            (do (when direct? (ir-direct-count! :fallback))
-                `(def ~def-name (fn ~@forms)))))
+            `(def ~def-name (fn ~@forms))))
       `(def ~def-name (fn ~@forms)))))
 
 ;; Bound by the compiler (and macroexpand) to the whole macro call form for

@@ -394,6 +394,8 @@
               (decimal? form)  (add-inst! ctx (ctx-block ctx) :const [] form)
               (ratio?   form)  (add-inst! ctx (ctx-block ctx) :const [] form)
               (uuid?    form)  (add-inst! ctx (ctx-block ctx) :const [] form)
+              (inst?    form)  (add-inst! ctx (ctx-block ctx) :const [] form)
+              (fn?      form)  (add-inst! ctx (ctx-block ctx) :const [] form)
               ;; Regex literals arrive pre-compiled from the reader (like the
               ;; tagged literals above) and carry as plain consts.
               (instance? java.util.regex.Pattern form)
@@ -946,14 +948,13 @@
         (add-inst! ctx (ctx-block ctx) :def [var-nid] meta)))))
 
 (def ^:private literal-scalar-preds
-  [nil? integer? float? string? keyword? boolean? char? ratio? decimal? uuid?
+  [nil? integer? float? string? keyword? boolean? char? ratio? decimal? uuid? inst?
    (fn [v] (instance? java.util.regex.Pattern v))])
 
 (defn is-literal? [v]
   "True for a self-evaluating scalar: the same set the bytecode compiler's
    isConstantLiteral admits, so a collection of them is one shared value on
-   every path. An #inst literal is absent because the IR builder has no
-   Instant constant at all."
+   every path."
   (boolean (some (fn [scalar?] (scalar? v)) literal-scalar-preds)))
 
 (defn constant-literal? [v]

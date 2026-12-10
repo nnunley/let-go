@@ -183,3 +183,59 @@ func TestDirectExecJankCompatRegressions(t *testing.T) {
 		t.Fatalf("multi-fn-template + future try = %v, want [115 [false :done true]]", v)
 	}
 }
+
+// TestDirectExecNoFallback verifies that metadata-wrapped defn names, #inst
+// literals, nested precompiled fn constants, and locals shadowing global
+// macros all compile directly under *ir-direct* with :fallback 0, and that an
+// unlowerable defn throws instead of silently falling back to bytecode.
+func TestDirectExecNoFallback(t *testing.T) {
+	ensureLoader()
+
+	// 1. Metadata-wrapped name (^:dynamic), #inst literal (standalone and in
+	// constant vector), local shadowing global macro (`amap`), parameter
+	// shadowing global macro (`amap`), and nested `defn` (fn? constant).
+	v := runLispExpr(t, `
+      (require 'ir.passes.pipeline 'ir.direct)
+      (reset-ir-direct-counts!)
+      (binding [*ir-direct* true]
+        (eval (quote (defn ^:dynamic *d-dyn-fn* [x] (+ x 1))))
+        (eval (quote (defn d-inst-fn []
+                       [(inst? #inst "2010-11-12T18:14:15.666Z")
+                        (= #inst "2010-11-12T18:14:15.666Z"
+                           (first [#inst "2010-11-12T18:14:15.666Z"]))])))
+        (eval (quote (defn d-shadow-let []
+                       (let [amap {:x 42}]
+                         (amap :x)))))
+        (eval (quote (defn d-shadow-param [amap]
+                       (amap :x))))
+        (eval (quote (defn d-nested-defn []
+                       [(defn d-nested-inner [] :ok)
+                        (d-nested-inner)]))))
+      [(*d-dyn-fn* 10)
+       (binding [*d-dyn-fn* (fn [x] (+ x 100))] (*d-dyn-fn* 10))
+       (d-inst-fn)
+       (d-shadow-let)
+       (d-shadow-param {:x 99})
+       [(var? (first (d-nested-defn))) (second (d-nested-defn))]
+       @*ir-direct-counts*]`)
+	want := "[11 110 [true true] 42 99 [true :ok] {:direct 6 :fallback 0}]"
+	if v.String() != want {
+		t.Fatalf("no-fallback scenarios = %v, want %s", v, want)
+	}
+
+	// 2. Intentionally unlowerable defn must throw loudly under *ir-direct*
+	// rather than falling back silently to bytecode.
+	v = runLispExpr(t, `
+      (require 'ir.passes.pipeline 'ir.direct)
+      (reset-ir-direct-counts!)
+      (let [res (try
+                  (binding [*ir-direct* true]
+                    (eval (quote (defn d-must-fail [] (unknown-ir-sym)))))
+                  :unexpected-ok
+                  (catch e
+                    [:threw (some? (index-of (str e) "ir-direct: defn d-must-fail"))]))]
+        [res @*ir-direct-counts*])`)
+	if v.String() != "[[:threw true] {:direct 0 :fallback 0}]" {
+		t.Fatalf("loud error check = %v, want [[:threw true] {:direct 0 :fallback 0}]", v)
+	}
+}
