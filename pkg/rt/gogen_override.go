@@ -98,6 +98,28 @@ func installGoOverride(ns *vm.Namespace, name string, fn vm.Value) {
 	v.SetRoot(fn)
 }
 
+// NativeNSDesc describes a lowered pure-defn namespace whose defs are 100%
+// satisfied by Go overrides, letting the host resolver skip bytecode decoding
+// and chunk execution when -tags gogen_ir is active.
+type NativeNSDesc struct {
+	Deps     []string
+	Privates []string
+}
+
+var nativeNSRegistry = map[string]NativeNSDesc{}
+
+// RegisterNativeNS registers descriptor metadata for a lowered pure-defn
+// namespace from its Go package init().
+func RegisterNativeNS(nsName string, deps []string, privates []string) {
+	nativeNSRegistry[nsName] = NativeNSDesc{Deps: deps, Privates: privates}
+}
+
+// LookupNativeNS reports whether nsName has a native-only fast-path descriptor.
+func LookupNativeNS(nsName string) (NativeNSDesc, bool) {
+	d, ok := nativeNSRegistry[nsName]
+	return d, ok
+}
+
 // ApplyGoOverrides installs any pending overrides for ns, then puts back every
 // override already installed on it, replacing whatever the bytecode or source
 // load that just finished produced. No-op for a namespace with no overrides.

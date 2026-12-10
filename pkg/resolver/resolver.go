@@ -264,11 +264,48 @@ func forceSourceNS(name string) bool {
 	return false
 }
 
+// loadNativeNS materializes a pure-defn namespace directly from registered
+// Go overrides without decoding or executing its bytecode chunk. Returns
+// (ns, true, nil) on success, (nil, false, nil) when no descriptor is registered.
+func (r *NSResolver) loadNativeNS(name string) (*vm.Namespace, bool, error) {
+	desc, ok := rt.LookupNativeNS(name)
+	if !ok {
+		return nil, false, nil
+	}
+	r.cloading[name] = true
+	defer delete(r.cloading, name)
+
+	for _, dep := range desc.Deps {
+		if _, err := rt.RequireNS(dep); err != nil {
+			return nil, true, err
+		}
+	}
+
+	ns := rt.LookupNS(name)
+	if ns == nil {
+		ns = rt.DefNSBare(name)
+	}
+	if rt.CoreNS != nil {
+		ns.Refer(rt.CoreNS, "", true)
+	}
+	rt.ApplyGoOverrides(ns)
+	for _, p := range desc.Privates {
+		if v := ns.LookupLocal(vm.Symbol(p)); v != nil {
+			v.SetPrivate()
+		}
+	}
+	rt.ClearNSNeedsLoad(name)
+	return ns, true, nil
+}
+
 // loadEmbedded loads bundled namespaces from embedded sources
 func (r *NSResolver) loadEmbedded(name string) (*vm.Namespace, error) {
-	// Try precompiled bytecode first — unless this ns is pinned to source
-	// loading via LG_FORCE_SOURCE_NS (dev loop; see forceSourceNS).
+	// Try fast-path / precompiled bytecode first — unless this ns is pinned to
+	// source loading via LG_FORCE_SOURCE_NS (dev loop; see forceSourceNS).
 	if !forceSourceNS(name) {
+		if ns, handled, err := r.loadNativeNS(name); handled {
+			return ns, err
+		}
 		chunk, typeScope, err := compiler.PrecompiledNSChunkWithScope(name)
 		if err != nil {
 			return nil, err

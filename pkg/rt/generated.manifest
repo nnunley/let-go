@@ -8,7 +8,7 @@ pkg/rt/core/ir/data/generated.lg scripts/generate.lg generator 4029eeb559d842d20
 pkg/rt/core/ir/data/generated.lg pkg/ir/ir_data.lg input 56b726cad1508d7c355612d6db39f9c7eb95ce6f5ae7f27fcdeb75345ae51a3e
 pkg/rt/core/ir/data/generated.lg pkg/rt/core/ir/data/generated.lg output 4d0b04f91c56ec50e752bdc522c2ede7690d6de8d8474eae88b64ed53b243774
 pkg/rt/core_compiled.lgb cmd/lgbgen/generate.go generator a6092b5c1b0f9cc88994b85943c727242a916fcc734d16d1d52c8c77e26a3cab
-pkg/rt/core_compiled.lgb cmd/lgbgen/main.go generator 6ec85705fd887b1fcb618259cc61aa4954e785efcb06f62b5f826febde281c51
+pkg/rt/core_compiled.lgb cmd/lgbgen/main.go generator 2f61ee551dff62887d63aac5a0b2c854c1a226af95405b495ad6f2042833ac85
 pkg/rt/core_compiled.lgb cmd/lgbgen/main_stub.go generator 44a9bb8e9e54a3cd8511467049f0683892e93a0fe3e3a0cc8fdd0fc53984e298
 pkg/rt/core_compiled.lgb pkg/bytecode/capabilities.go generator 35b2f22d5cb99d7fbb378b2144b57b2fd1ae358ae6999b56a633e438cae57f47
 pkg/rt/core_compiled.lgb pkg/bytecode/debug_companion.go generator 7be3e8dda7128d964b18a49d968b49a2d8e60aa167ecdf8e993ef25a96fff446
@@ -25,7 +25,7 @@ pkg/rt/core_compiled.lgb pkg/bytecode/tags.go generator 8241416712042e009361c1dc
 pkg/rt/core_compiled.lgb pkg/compiler/cell.go generator 48e204420afb4c410d41764275616df57abef33ee601a03921bf6a8e7469087a
 pkg/rt/core_compiled.lgb pkg/compiler/compiler.go generator 90646aa5bb0e51a358baa11a01c4d43121cce129e1a011747832dfd6082f63a2
 pkg/rt/core_compiled.lgb pkg/compiler/errors.go generator 8386f374e7230c46179613b834f97bab3ecad4402ed298c9c0df2cf98d894854
-pkg/rt/core_compiled.lgb pkg/compiler/eval.go generator 9236d95431916784c97e16baa638244d64348dd02b933631ebb7c84ef2065d7c
+pkg/rt/core_compiled.lgb pkg/compiler/eval.go generator 6723f5b0e9f403e8ef5589ea396ba0b0fda3e912ede7f08524b2e1229b0592aa
 pkg/rt/core_compiled.lgb pkg/compiler/forms.go generator cad316be111447e4a707a96ef90927e678df375bb1f008112150f64a45f1b1fe
 pkg/rt/core_compiled.lgb pkg/compiler/init.go generator f2d212196585fed4c367469ba3d97d08e58fec2b48a9bcf4e3f4cb304dedcfa3
 pkg/rt/core_compiled.lgb pkg/compiler/reader.go generator be733cd40d32240ef4800ab421f8653dd9fa7d86d89b078c71a3488b0ecd4f16
@@ -46,7 +46,7 @@ pkg/rt/core_compiled.lgb pkg/glplat/internal/registry/registry.go generator 1aaf
 pkg/rt/core_compiled.lgb pkg/ir/op_exports.go generator 8db7cd8320c0b134f2c965aa0b1e66127bc91892ab14ec71d1193861044d8ff8
 pkg/rt/core_compiled.lgb pkg/ir/op_generated.go generator 07863c49dc579079c4273ea664d0b3ddb3efe471008b3ba4215ce6ef44243f7b
 pkg/rt/core_compiled.lgb pkg/ir/op_lookup.go generator 08d0527e7c33a41f39c3bd8d2ee85f0b37879834409073e4d97b0e1b7c342224
-pkg/rt/core_compiled.lgb pkg/resolver/resolver.go generator ea9a4251bdeccce0950fb511969298003147c9e57d9ef225c42eae3276c7554b
+pkg/rt/core_compiled.lgb pkg/resolver/resolver.go generator 885d7f34f0beb1555b1ebef6065a045b77931c5600179a5a02e61497a8f37c73
 pkg/rt/core_compiled.lgb pkg/rt/async.go generator 9fffc835ef00c0edca4916b439623099929df9ab8b71a53237a02882a33cbead
 pkg/rt/core_compiled.lgb pkg/rt/audio.go generator 63bec41611b5dcc0d37eb2d9606a0c548f45af79cc55ac639e1d156a3a251fb6
 pkg/rt/core_compiled.lgb pkg/rt/base64.go generator 845dd4c2795b31f2145111472fb4cf89e6a1bce1c9a845b30015d3d6a990e089
@@ -132,7 +132,7 @@ pkg/rt/core_compiled.lgb pkg/rt/file_var.go generator 635d5efdddffb1fba73012f4b2
 pkg/rt/core_compiled.lgb pkg/rt/flush_wasip1.go generator fb31e6c8093a364583b849d17b358cf52448b282815f8385aec229c25612f824
 pkg/rt/core_compiled.lgb pkg/rt/gogen.go generator cf091319a280bef8cc137ea959e3dd28c78c9e38a7fd4ecfaaca210898974e75
 pkg/rt/core_compiled.lgb pkg/rt/gogen/gogen.lg generator b918ae84b4d1bbdae2f8c095105bc7dcf691f5ed4b4447b18b579be1f6ac09ab
-pkg/rt/core_compiled.lgb pkg/rt/gogen_override.go generator e93d364812fc627bdb8d355375293e09eb4774a1986c954082d2d10755ddfaff
+pkg/rt/core_compiled.lgb pkg/rt/gogen_override.go generator 7995891fad8c5112ca4c1917664b4ce49cc44e2a128755ae8621f666d200b55c
 pkg/rt/core_compiled.lgb pkg/rt/gogen_src.go generator 192aeea206466054b2429a981f8215f8f35b16bdab4ff3e9acfd221575acdc82
 pkg/rt/core_compiled.lgb pkg/rt/golower_runtime.go generator 03f1fa0d2dcf6563e7c724d323621f31030c69c00c90d3db8e1e2097a9548b83
 pkg/rt/core_compiled.lgb pkg/rt/hash_murmur3.go generator 40f4cba9df358e49513d429a9ba55e76b46ccf7892f136681bcac14052991d08
@@ -376,7 +376,7 @@ pkg/rt/core_compiled.lgb pkg/rt/core/walk.lg input 9866ba54606595988cc2efa4de139
 pkg/rt/core_compiled.lgb pkg/rt/core/zip.lg input c0b0d5795a5b6ebe32f8b58ed86bd39575a2f2a38fef30402137c8e978171396
 pkg/rt/core_compiled.lgb pkg/rt/core_compiled.lgb output a618110425044037c6c9d89e37eb1e042c95a7ebd7a5fdff4e218551f4a2a717
 pkg/rt/core_go_lowered/ cmd/lgbgen/generate.go generator a6092b5c1b0f9cc88994b85943c727242a916fcc734d16d1d52c8c77e26a3cab
-pkg/rt/core_go_lowered/ cmd/lgbgen/main.go generator 6ec85705fd887b1fcb618259cc61aa4954e785efcb06f62b5f826febde281c51
+pkg/rt/core_go_lowered/ cmd/lgbgen/main.go generator 2f61ee551dff62887d63aac5a0b2c854c1a226af95405b495ad6f2042833ac85
 pkg/rt/core_go_lowered/ cmd/lgbgen/main_stub.go generator 44a9bb8e9e54a3cd8511467049f0683892e93a0fe3e3a0cc8fdd0fc53984e298
 pkg/rt/core_go_lowered/ pkg/bytecode/capabilities.go generator 35b2f22d5cb99d7fbb378b2144b57b2fd1ae358ae6999b56a633e438cae57f47
 pkg/rt/core_go_lowered/ pkg/bytecode/debug_companion.go generator 7be3e8dda7128d964b18a49d968b49a2d8e60aa167ecdf8e993ef25a96fff446
@@ -393,7 +393,7 @@ pkg/rt/core_go_lowered/ pkg/bytecode/tags.go generator 8241416712042e009361c1dcc
 pkg/rt/core_go_lowered/ pkg/compiler/cell.go generator 48e204420afb4c410d41764275616df57abef33ee601a03921bf6a8e7469087a
 pkg/rt/core_go_lowered/ pkg/compiler/compiler.go generator 90646aa5bb0e51a358baa11a01c4d43121cce129e1a011747832dfd6082f63a2
 pkg/rt/core_go_lowered/ pkg/compiler/errors.go generator 8386f374e7230c46179613b834f97bab3ecad4402ed298c9c0df2cf98d894854
-pkg/rt/core_go_lowered/ pkg/compiler/eval.go generator 9236d95431916784c97e16baa638244d64348dd02b933631ebb7c84ef2065d7c
+pkg/rt/core_go_lowered/ pkg/compiler/eval.go generator 6723f5b0e9f403e8ef5589ea396ba0b0fda3e912ede7f08524b2e1229b0592aa
 pkg/rt/core_go_lowered/ pkg/compiler/forms.go generator cad316be111447e4a707a96ef90927e678df375bb1f008112150f64a45f1b1fe
 pkg/rt/core_go_lowered/ pkg/compiler/init.go generator f2d212196585fed4c367469ba3d97d08e58fec2b48a9bcf4e3f4cb304dedcfa3
 pkg/rt/core_go_lowered/ pkg/compiler/reader.go generator be733cd40d32240ef4800ab421f8653dd9fa7d86d89b078c71a3488b0ecd4f16
@@ -414,7 +414,7 @@ pkg/rt/core_go_lowered/ pkg/glplat/internal/registry/registry.go generator 1aafb
 pkg/rt/core_go_lowered/ pkg/ir/op_exports.go generator 8db7cd8320c0b134f2c965aa0b1e66127bc91892ab14ec71d1193861044d8ff8
 pkg/rt/core_go_lowered/ pkg/ir/op_generated.go generator 07863c49dc579079c4273ea664d0b3ddb3efe471008b3ba4215ce6ef44243f7b
 pkg/rt/core_go_lowered/ pkg/ir/op_lookup.go generator 08d0527e7c33a41f39c3bd8d2ee85f0b37879834409073e4d97b0e1b7c342224
-pkg/rt/core_go_lowered/ pkg/resolver/resolver.go generator ea9a4251bdeccce0950fb511969298003147c9e57d9ef225c42eae3276c7554b
+pkg/rt/core_go_lowered/ pkg/resolver/resolver.go generator 885d7f34f0beb1555b1ebef6065a045b77931c5600179a5a02e61497a8f37c73
 pkg/rt/core_go_lowered/ pkg/rt/async.go generator 9fffc835ef00c0edca4916b439623099929df9ab8b71a53237a02882a33cbead
 pkg/rt/core_go_lowered/ pkg/rt/audio.go generator 63bec41611b5dcc0d37eb2d9606a0c548f45af79cc55ac639e1d156a3a251fb6
 pkg/rt/core_go_lowered/ pkg/rt/base64.go generator 845dd4c2795b31f2145111472fb4cf89e6a1bce1c9a845b30015d3d6a990e089
@@ -500,7 +500,7 @@ pkg/rt/core_go_lowered/ pkg/rt/file_var.go generator 635d5efdddffb1fba73012f4b25
 pkg/rt/core_go_lowered/ pkg/rt/flush_wasip1.go generator fb31e6c8093a364583b849d17b358cf52448b282815f8385aec229c25612f824
 pkg/rt/core_go_lowered/ pkg/rt/gogen.go generator cf091319a280bef8cc137ea959e3dd28c78c9e38a7fd4ecfaaca210898974e75
 pkg/rt/core_go_lowered/ pkg/rt/gogen/gogen.lg generator b918ae84b4d1bbdae2f8c095105bc7dcf691f5ed4b4447b18b579be1f6ac09ab
-pkg/rt/core_go_lowered/ pkg/rt/gogen_override.go generator e93d364812fc627bdb8d355375293e09eb4774a1986c954082d2d10755ddfaff
+pkg/rt/core_go_lowered/ pkg/rt/gogen_override.go generator 7995891fad8c5112ca4c1917664b4ce49cc44e2a128755ae8621f666d200b55c
 pkg/rt/core_go_lowered/ pkg/rt/gogen_src.go generator 192aeea206466054b2429a981f8215f8f35b16bdab4ff3e9acfd221575acdc82
 pkg/rt/core_go_lowered/ pkg/rt/golower_runtime.go generator 03f1fa0d2dcf6563e7c724d323621f31030c69c00c90d3db8e1e2097a9548b83
 pkg/rt/core_go_lowered/ pkg/rt/hash_murmur3.go generator 40f4cba9df358e49513d429a9ba55e76b46ccf7892f136681bcac14052991d08
@@ -753,7 +753,7 @@ pkg/rt/ir_bridge_generated.go pkg/ir/ir_bridge.lg input 1c81d941fbde0a90016b4561
 pkg/rt/ir_bridge_generated.go scripts/gen/ir_bridge_generated.head input 45ec6db636a5f34c82892da681d33c4f186e0e953bc36600be2eac2d770e357e
 pkg/rt/ir_bridge_generated.go pkg/rt/ir_bridge_generated.go output e9147537efd6da82ca9023b8fe7ef249cecaae89bae5893a51db4113d95aa2d9
 pkg/rt/ir_compiled.lgb cmd/lgbgen/generate.go generator a6092b5c1b0f9cc88994b85943c727242a916fcc734d16d1d52c8c77e26a3cab
-pkg/rt/ir_compiled.lgb cmd/lgbgen/main.go generator 6ec85705fd887b1fcb618259cc61aa4954e785efcb06f62b5f826febde281c51
+pkg/rt/ir_compiled.lgb cmd/lgbgen/main.go generator 2f61ee551dff62887d63aac5a0b2c854c1a226af95405b495ad6f2042833ac85
 pkg/rt/ir_compiled.lgb cmd/lgbgen/main_stub.go generator 44a9bb8e9e54a3cd8511467049f0683892e93a0fe3e3a0cc8fdd0fc53984e298
 pkg/rt/ir_compiled.lgb pkg/bytecode/capabilities.go generator 35b2f22d5cb99d7fbb378b2144b57b2fd1ae358ae6999b56a633e438cae57f47
 pkg/rt/ir_compiled.lgb pkg/bytecode/debug_companion.go generator 7be3e8dda7128d964b18a49d968b49a2d8e60aa167ecdf8e993ef25a96fff446
@@ -770,7 +770,7 @@ pkg/rt/ir_compiled.lgb pkg/bytecode/tags.go generator 8241416712042e009361c1dcc2
 pkg/rt/ir_compiled.lgb pkg/compiler/cell.go generator 48e204420afb4c410d41764275616df57abef33ee601a03921bf6a8e7469087a
 pkg/rt/ir_compiled.lgb pkg/compiler/compiler.go generator 90646aa5bb0e51a358baa11a01c4d43121cce129e1a011747832dfd6082f63a2
 pkg/rt/ir_compiled.lgb pkg/compiler/errors.go generator 8386f374e7230c46179613b834f97bab3ecad4402ed298c9c0df2cf98d894854
-pkg/rt/ir_compiled.lgb pkg/compiler/eval.go generator 9236d95431916784c97e16baa638244d64348dd02b933631ebb7c84ef2065d7c
+pkg/rt/ir_compiled.lgb pkg/compiler/eval.go generator 6723f5b0e9f403e8ef5589ea396ba0b0fda3e912ede7f08524b2e1229b0592aa
 pkg/rt/ir_compiled.lgb pkg/compiler/forms.go generator cad316be111447e4a707a96ef90927e678df375bb1f008112150f64a45f1b1fe
 pkg/rt/ir_compiled.lgb pkg/compiler/init.go generator f2d212196585fed4c367469ba3d97d08e58fec2b48a9bcf4e3f4cb304dedcfa3
 pkg/rt/ir_compiled.lgb pkg/compiler/reader.go generator be733cd40d32240ef4800ab421f8653dd9fa7d86d89b078c71a3488b0ecd4f16
@@ -791,7 +791,7 @@ pkg/rt/ir_compiled.lgb pkg/glplat/internal/registry/registry.go generator 1aafb2
 pkg/rt/ir_compiled.lgb pkg/ir/op_exports.go generator 8db7cd8320c0b134f2c965aa0b1e66127bc91892ab14ec71d1193861044d8ff8
 pkg/rt/ir_compiled.lgb pkg/ir/op_generated.go generator 07863c49dc579079c4273ea664d0b3ddb3efe471008b3ba4215ce6ef44243f7b
 pkg/rt/ir_compiled.lgb pkg/ir/op_lookup.go generator 08d0527e7c33a41f39c3bd8d2ee85f0b37879834409073e4d97b0e1b7c342224
-pkg/rt/ir_compiled.lgb pkg/resolver/resolver.go generator ea9a4251bdeccce0950fb511969298003147c9e57d9ef225c42eae3276c7554b
+pkg/rt/ir_compiled.lgb pkg/resolver/resolver.go generator 885d7f34f0beb1555b1ebef6065a045b77931c5600179a5a02e61497a8f37c73
 pkg/rt/ir_compiled.lgb pkg/rt/async.go generator 9fffc835ef00c0edca4916b439623099929df9ab8b71a53237a02882a33cbead
 pkg/rt/ir_compiled.lgb pkg/rt/audio.go generator 63bec41611b5dcc0d37eb2d9606a0c548f45af79cc55ac639e1d156a3a251fb6
 pkg/rt/ir_compiled.lgb pkg/rt/base64.go generator 845dd4c2795b31f2145111472fb4cf89e6a1bce1c9a845b30015d3d6a990e089
@@ -877,7 +877,7 @@ pkg/rt/ir_compiled.lgb pkg/rt/file_var.go generator 635d5efdddffb1fba73012f4b25f
 pkg/rt/ir_compiled.lgb pkg/rt/flush_wasip1.go generator fb31e6c8093a364583b849d17b358cf52448b282815f8385aec229c25612f824
 pkg/rt/ir_compiled.lgb pkg/rt/gogen.go generator cf091319a280bef8cc137ea959e3dd28c78c9e38a7fd4ecfaaca210898974e75
 pkg/rt/ir_compiled.lgb pkg/rt/gogen/gogen.lg generator b918ae84b4d1bbdae2f8c095105bc7dcf691f5ed4b4447b18b579be1f6ac09ab
-pkg/rt/ir_compiled.lgb pkg/rt/gogen_override.go generator e93d364812fc627bdb8d355375293e09eb4774a1986c954082d2d10755ddfaff
+pkg/rt/ir_compiled.lgb pkg/rt/gogen_override.go generator 7995891fad8c5112ca4c1917664b4ce49cc44e2a128755ae8621f666d200b55c
 pkg/rt/ir_compiled.lgb pkg/rt/gogen_src.go generator 192aeea206466054b2429a981f8215f8f35b16bdab4ff3e9acfd221575acdc82
 pkg/rt/ir_compiled.lgb pkg/rt/golower_runtime.go generator 03f1fa0d2dcf6563e7c724d323621f31030c69c00c90d3db8e1e2097a9548b83
 pkg/rt/ir_compiled.lgb pkg/rt/hash_murmur3.go generator 40f4cba9df358e49513d429a9ba55e76b46ccf7892f136681bcac14052991d08
@@ -1148,7 +1148,7 @@ pkg/rt/zz_primitives_generated.go pkg/rt/exit_stub.go input 18e44734a3d455a9b5c9
 pkg/rt/zz_primitives_generated.go pkg/rt/file_var.go input 635d5efdddffb1fba73012f4b25fcfdc1c1178887536ebda32ed74414e631b10
 pkg/rt/zz_primitives_generated.go pkg/rt/flush_wasip1.go input fb31e6c8093a364583b849d17b358cf52448b282815f8385aec229c25612f824
 pkg/rt/zz_primitives_generated.go pkg/rt/gogen.go input cf091319a280bef8cc137ea959e3dd28c78c9e38a7fd4ecfaaca210898974e75
-pkg/rt/zz_primitives_generated.go pkg/rt/gogen_override.go input e93d364812fc627bdb8d355375293e09eb4774a1986c954082d2d10755ddfaff
+pkg/rt/zz_primitives_generated.go pkg/rt/gogen_override.go input 7995891fad8c5112ca4c1917664b4ce49cc44e2a128755ae8621f666d200b55c
 pkg/rt/zz_primitives_generated.go pkg/rt/gogen_src.go input 192aeea206466054b2429a981f8215f8f35b16bdab4ff3e9acfd221575acdc82
 pkg/rt/zz_primitives_generated.go pkg/rt/golower_runtime.go input 03f1fa0d2dcf6563e7c724d323621f31030c69c00c90d3db8e1e2097a9548b83
 pkg/rt/zz_primitives_generated.go pkg/rt/hash_murmur3.go input 40f4cba9df358e49513d429a9ba55e76b46ccf7892f136681bcac14052991d08

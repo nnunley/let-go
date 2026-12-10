@@ -141,6 +141,12 @@ func PrecompiledTypeScope() *vm.TypeScope {
 	return precompiledCore.Types
 }
 
+// PrecompiledIRDeferredNS reports whether ir_compiled.lgb is either not yet
+// decoded or still has name deferred (not materialized).
+func PrecompiledIRDeferredNS(name string) bool {
+	return precompiledIR == nil || precompiledIR.DeferredNS(name)
+}
+
 // evalInNSChild is the namespace-aware eval behind rt.SetEvalInNS (pod
 // client-side code). Pod evals are transient, so it compiles through a
 // per-call transient compiler; named rather than inline so the const-pool

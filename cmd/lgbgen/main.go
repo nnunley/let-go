@@ -1112,6 +1112,10 @@ func runGoTarget(outDir, codeDir string, opts goTargetOpts) {
 		pkgDir    string
 		relDir    string
 		defnCount int
+		pureDefn  bool
+		deps      []string
+		allDefns  []string
+		privates  []string
 	}
 	var goSpecs []goNsSpec
 	var specVals []vm.Value // parallel Lisp specs: [pkg-name ns-sym forms import-path]
@@ -1148,6 +1152,9 @@ func runGoTarget(outDir, codeDir string, opts goTargetOpts) {
 		// (conj/reduce/map/…) go direct instead of trampolining via rt.CachedVarFn.
 		r := compiler.NewLispReader(strings.NewReader(src), "<embedded:"+ns.name+">")
 		var defnForms []vm.Value
+		pureDefn := strings.HasPrefix(ns.name, "ir.")
+		var allDefns []string
+		var privates []string
 		for {
 			form, err := r.Read()
 			if err != nil {
@@ -1162,8 +1169,33 @@ func runGoTarget(outDir, codeDir string, opts goTargetOpts) {
 				fmt.Fprintf(os.Stderr, "%s: read error: %v\n", ns.name, err)
 				os.Exit(1)
 			}
+			if form == nil || form.Type() == vm.VoidType {
+				continue
+			}
 			if isDefnOnly(form) || isMultimethodForm(form) || isTypeDeclForm(form) {
 				defnForms = append(defnForms, form)
+			}
+			if pureDefn {
+				switch {
+				case formHeadIs(form, "ns"):
+					if hasReferClojureClause(form) {
+						pureDefn = false
+					}
+				case formHeadIs(form, "declare"):
+					// Allowed forward declaration in pure-defn namespaces.
+				case isDefnOnly(form):
+					fnName, isPriv, ok := extractDefnMeta(form)
+					if !ok {
+						pureDefn = false
+					} else {
+						allDefns = append(allDefns, fnName)
+						if isPriv {
+							privates = append(privates, fnName)
+						}
+					}
+				default:
+					pureDefn = false
+				}
 			}
 		}
 
@@ -1198,12 +1230,20 @@ func runGoTarget(outDir, codeDir string, opts goTargetOpts) {
 			vm.NewPersistentVector(defnForms),
 			vm.String(importPath),
 		}))
+		var deps []string
+		if pureDefn && len(allDefns) > 0 {
+			deps = parseRequires(src)
+		}
 		goSpecs = append(goSpecs, goNsSpec{
 			nsName:    ns.name,
 			pkgName:   pkgName,
 			pkgDir:    pkgDir,
 			relDir:    relDir,
 			defnCount: len(defnForms),
+			pureDefn:  pureDefn && len(allDefns) > 0,
+			deps:      deps,
+			allDefns:  allDefns,
+			privates:  privates,
 		})
 	}
 
@@ -1244,10 +1284,15 @@ func runGoTarget(outDir, codeDir string, opts goTargetOpts) {
 			failed = append(failed, spec.nsName)
 			continue
 		}
+		srcStr := string(goSrc)
+		if spec.pureDefn && hasFullOverrideCoverage(srcStr, spec.allDefns) {
+			sort.Strings(spec.privates)
+			srcStr += formatNativeNSInit(spec.nsName, spec.deps, spec.privates)
+		}
 		filename := filepath.Join(spec.pkgDir, spec.pkgName+".go")
 		// Stamp the generated banner so cleanGoOutputDir can later recognize
 		// this as an lgbgen-owned file and never mistake a user file for one.
-		banneredSrc := goGeneratedBanner + "\n\n" + string(goSrc)
+		banneredSrc := goGeneratedBanner + "\n\n" + srcStr
 		if err := writeGeneratedFile(filename, []byte(banneredSrc)); err != nil {
 			fmt.Fprintf(os.Stderr, "%s: write %s: %v\n", spec.nsName, filename, err)
 			os.Exit(1)
@@ -1498,4 +1543,90 @@ func isSingleArityDefn(form vm.Value) bool {
 		}
 	}
 	return false
+}
+
+func hasReferClojureClause(form vm.Value) bool {
+	list, ok := form.(vm.Sequable)
+	if !ok {
+		return false
+	}
+	for s := list.Seq(); s != nil; s = s.Next() {
+		clause, ok := s.First().(vm.Sequable)
+		if !ok {
+			continue
+		}
+		if cseq := clause.Seq(); cseq != nil {
+			if kw, ok := cseq.First().(vm.Keyword); ok && string(kw) == "refer-clojure" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func extractDefnMeta(form vm.Value) (string, bool, bool) {
+	list, ok := form.(vm.Sequable)
+	if !ok {
+		return "", false, false
+	}
+	seq := list.Seq()
+	if seq == nil {
+		return "", false, false
+	}
+	head, ok := seq.First().(vm.Symbol)
+	if !ok {
+		return "", false, false
+	}
+	priv := string(head) == "defn-"
+	next := seq.Next()
+	if next == nil {
+		return "", false, false
+	}
+	sym, ok := next.First().(vm.Symbol)
+	if !ok {
+		return "", false, false
+	}
+	return string(sym), priv, true
+}
+
+func hasFullOverrideCoverage(goSrc string, defns []string) bool {
+	if len(defns) == 0 {
+		return false
+	}
+	idx := strings.Index(goSrc, "rt.RegisterGoOverrides(")
+	if idx == -1 {
+		return false
+	}
+	end := strings.Index(goSrc[idx:], "\n}\n")
+	if end == -1 {
+		end = len(goSrc) - idx
+	}
+	block := goSrc[idx : idx+end]
+	for _, fnName := range defns {
+		if !strings.Contains(block, fmt.Sprintf("%q: __gogen_wrap", fnName)) {
+			return false
+		}
+	}
+	return true
+}
+
+func formatGoStringSlice(vals []string) string {
+	if len(vals) == 0 {
+		return "nil"
+	}
+	var b strings.Builder
+	b.WriteString("[]string{")
+	for i, v := range vals {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		fmt.Fprintf(&b, "%q", v)
+	}
+	b.WriteString("}")
+	return b.String()
+}
+
+func formatNativeNSInit(nsName string, deps []string, privates []string) string {
+	return fmt.Sprintf("\nfunc init() {\n\trt.RegisterNativeNS(%q, %s, %s)\n}\n",
+		nsName, formatGoStringSlice(deps), formatGoStringSlice(privates))
 }
