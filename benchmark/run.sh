@@ -170,7 +170,7 @@ fi
 echo "Verifying let-go (ir-direct) dispatch..."
 for bench in "${BENCHMARKS[@]}"; do
     name="$(benchmark_name "$bench")"
-    "$LETGO_IR_DIRECT" -source-paths "$AOT_SRC" -e "(require 'ir.passes.pipeline) (require 'ir.direct) (reset-ir-direct-counts!) (binding [*ir-direct* true] (require 'bench.${name})) (let [c @*ir-direct-counts*] (when (or (= 0 (:direct c)) (> (:fallback c) 0)) (println \"ir-direct verify ERROR: bench.${name}\" c) (os/exit 2)))" >/dev/null
+    "$LETGO_IR_DIRECT" -source-paths "$AOT_SRC" -e "(require 'ir.direct-pipeline) (reset-ir-direct-counts!) (binding [*ir-direct* true *ir-direct-threshold* 0] (require 'bench.${name})) (let [c @*ir-direct-counts*] (when (or (= 0 (:direct c)) (> (:fallback c) 0)) (println \"ir-direct verify ERROR: bench.${name}\" c) (os/exit 2)))" >/dev/null
 done
 
 # Per-benchmark commands for the let-go legs (identical fixtures).

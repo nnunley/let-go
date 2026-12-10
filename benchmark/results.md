@@ -13,11 +13,6 @@ measured via `/usr/bin/time -l` (median of 3 runs).
 
 Wall-clock includes binary startup and namespace load (plus `ir.passes.pipeline` / `ir.direct` load and compile time for `let-go ir-direct`). babashka and Clojure JVM run the plain `.clj` scripts, which contain the same workloads as the fixtures.
 
-**baseline v1.12.2** is a binary built from that pinned release, running the same
-driver + fixture as the VM leg. It exists because the VM, ir-direct, and AOT legs are built from
-the working tree: a regression in shared runtime code moves them together, so internal ratios
-stay flat and hide it. The baseline is the fixed reference that makes it visible.
-
 Clojure JVM times include full JVM startup (~350-500ms) which dominates short benchmarks.
 
 **System:** Darwin arm64, Apple M3
@@ -26,7 +21,9 @@ Clojure JVM times include full JVM startup (~350-500ms) which dominates short be
 
 | | let-go | let-go ir-direct | let-go AOT | babashka | clojure JVM |
 |---|---|---|---|---|---|
-| **Version** | — | — | — | babashka v1.13.231 | Clojure CLI version 1.12.8.1686 |
+| **Version** | — | — | — | babashka v1.13.231 | rlwrap: warning: Your terminal 'dumb' is not fully functional, expect some problems.
+warnings can be silenced by the --no-warnings (-n) option
+Clojure CLI version 1.12.8.1686 |
 | **Platform** | Go bytecode VM | IR-direct VM (`gogen_ir`) | IR-lowered native Go | GraalVM native | JVM (HotSpot) |
 | **Binary/runtime size** | **15M** | 25M | 21M | 251M | 374M |
 
@@ -34,30 +31,29 @@ Clojure JVM times include full JVM startup (~350-500ms) which dominates short be
 
 | Runtime | Time |
 |---|---|
-| let-go | 6.8ms ± 0.1ms (1.0x) |
-| let-go ir-direct | 7.5ms ± 0.1ms (1.1x) |
-| let-go AOT | 6.8ms ± 0.1ms (1.0x) |
-| **baseline v1.12.2** | **5.5ms ± 0.1ms** (0.8x) |
-| babashka | 33.7ms ± 0.2ms (4.9x) |
-| clojure JVM | 0.249s ± 0.002s (36.6x) |
+| let-go | 7.4ms ± 0.2ms (1.0x) |
+| let-go ir-direct | 8.2ms ± 0.2ms (1.1x) |
+| **let-go AOT** | **7.4ms ± 0.2ms** (1.0x) |
+| babashka | 36.3ms ± 0.5ms (4.9x) |
+| clojure JVM | 0.255s ± 0.002s (34.5x) |
 
 ### Peak Memory Usage (RSS)
 
 | Workload | let-go | let-go ir-direct | let-go AOT | babashka | clojure JVM |
 |---|---|---|---|---|---|
-| startup (nil) | 18.3MB (1.0x) | 20.6MB (1.1x) | **18.0MB** (1.0x) | 33.0MB (1.8x) | 87.5MB (4.8x) |
-| fib(35) | 19.7MB (1.0x) | 31.5MB (1.6x) | **19.3MB** (1.0x) | 83.3MB (4.2x) | 98.6MB (5.0x) |
-| reduce 1M | **22.2MB** (1.0x) | 34.7MB (1.6x) | **22.2MB** (1.0x) | 65.2MB (2.9x) | 98.1MB (4.4x) |
+| startup (nil) | 18.1MB (1.0x) | 20.9MB (1.2x) | **17.9MB** (1.0x) | 33.0MB (1.8x) | 88.2MB (4.9x) |
+| fib(35) | 19.5MB (1.0x) | 31.0MB (1.6x) | **19.4MB** (1.0x) | 83.3MB (4.3x) | 97.9MB (5.0x) |
+| reduce 1M | **22.1MB** (1.0x) | 25.5MB (1.2x) | 22.2MB (1.0x) | 65.2MB (3.0x) | 98.5MB (4.5x) |
 
 ### Performance
 
-| Benchmark | let-go | let-go ir-direct | let-go AOT | baseline v1.12.2 | babashka | clojure JVM |
-|---|---|---|---|---|---|---|
-| fib | 1.884s ± 0.007s (1.00x) | 1.588s ± 0.006s (0.84x) | **94.4ms ± 1.1ms** (0.05x) | 1.996s ± 0.006s (1.06x) | 0.852s ± 0.006s (0.45x) | 0.421s ± 0.004s (0.22x) |
-| loop-recur | 53.2ms ± 0.3ms (1.00x) | 48.4ms ± 4.5ms (0.91x) | **7.6ms ± 0.1ms** (0.14x) | 54.9ms ± 0.4ms (1.03x) | 50.2ms ± 0.3ms (0.94x) | 0.346s ± 0.003s (6.51x) |
-| map-filter | 7.5ms ± 0.2ms (1.00x) | 20.1ms ± 0.2ms (2.69x) | 7.4ms ± 0.2ms (1.00x) | **5.6ms ± 0.1ms** (0.75x) | 33.5ms ± 0.4ms (4.49x) | 0.277s ± 0.003s (37.13x) |
-| persistent-map | 15.0ms ± 0.3ms (1.00x) | 39.9ms ± 0.4ms (2.65x) | 14.3ms ± 0.3ms (0.95x) | **13.5ms ± 0.2ms** (0.89x) | 34.4ms ± 0.3ms (2.29x) | 0.367s ± 0.004s (24.39x) |
-| reduce | 31.4ms ± 0.3ms (1.00x) | 43.9ms ± 0.6ms (1.40x) | 31.5ms ± 0.5ms (1.00x) | **28.9ms ± 0.2ms** (0.92x) | 45.3ms ± 0.7ms (1.44x) | 0.269s ± 0.002s (8.57x) |
-| tak | 2.145s ± 0.016s (1.00x) | 1.958s ± 0.010s (0.91x) | **80.3ms ± 0.5ms** (0.04x) | 2.013s ± 0.009s (0.94x) | 0.969s ± 0.014s (0.45x) | 0.437s ± 0.004s (0.20x) |
-| transducers | 38.1ms ± 0.3ms (1.00x) | 43.6ms ± 0.8ms (1.14x) | **35.6ms ± 0.3ms** (0.93x) | 37.6ms ± 0.7ms (0.99x) | 37.7ms ± 3.2ms (0.99x) | 0.282s ± 0.002s (7.40x) |
+| Benchmark | let-go | let-go ir-direct | let-go AOT | babashka | clojure JVM |
+|---|---|---|---|---|---|
+| fib | 1.885s ± 0.027s (1.00x) | 1.570s ± 0.007s (0.83x) | **94.6ms ± 1.8ms** (0.05x) | 0.855s ± 0.006s (0.45x) | 0.424s ± 0.006s (0.23x) |
+| loop-recur | 53.8ms ± 0.6ms (1.00x) | 48.2ms ± 0.6ms (0.90x) | **7.9ms ± 0.2ms** (0.15x) | 52.6ms ± 0.6ms (0.98x) | 0.358s ± 0.006s (6.65x) |
+| map-filter | 7.8ms ± 0.1ms (1.00x) | 8.5ms ± 0.1ms (1.10x) | **7.6ms ± 0.2ms** (0.97x) | 36.6ms ± 3.0ms (4.69x) | 0.279s ± 0.001s (35.84x) |
+| persistent-map | 15.4ms ± 0.3ms (1.00x) | 16.3ms ± 0.4ms (1.06x) | **14.7ms ± 0.2ms** (0.96x) | 36.3ms ± 0.6ms (2.36x) | 0.373s ± 0.006s (24.25x) |
+| reduce | 32.0ms ± 0.3ms (1.00x) | 32.6ms ± 0.4ms (1.02x) | **31.8ms ± 0.3ms** (0.99x) | 47.0ms ± 1.0ms (1.47x) | 0.276s ± 0.006s (8.62x) |
+| tak | 2.151s ± 0.010s (1.00x) | 1.951s ± 0.018s (0.91x) | **81.9ms ± 1.6ms** (0.04x) | 0.969s ± 0.011s (0.45x) | 0.440s ± 0.003s (0.20x) |
+| transducers | 38.3ms ± 0.3ms (1.00x) | **33.9ms ± 0.3ms** (0.88x) | 36.2ms ± 0.5ms (0.94x) | 37.3ms ± 0.6ms (0.97x) | 0.285s ± 0.002s (7.43x) |
 

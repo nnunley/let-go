@@ -43,12 +43,14 @@
    (not (eq (fn [x] (+ 2 x)) (fn [x] (+ 2 x))))])
 (set! *ir-compile* false)
 
+(set! *ir-direct-threshold* 0)
 (set! *ir-direct* true)
 (defn probe-ir-direct [eq]
   [(let [f (fn [x] (+ 2 x)) g f] (eq f g))
    (let [m (fn [x] (+ 1 x))] (eq m m m))
    (not (eq (fn [x] (+ 2 x)) (fn [x] (+ 2 x))))])
 (set! *ir-direct* false)
+(set! *ir-direct-threshold* 64)
 
 (deftest fn-identity-survives-lowering
   (testing "plain bytecode preserves fn identity"

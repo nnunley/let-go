@@ -114,8 +114,10 @@ func TestClojureTestSuite(t *testing.T) {
 	if suiteIRDirectMode() {
 		irCtx := compiler.NewCompiler(bootstrapConsts, coreNS)
 		if _, _, err := irCtx.CompileMultiple(strings.NewReader(`
-			(require 'ir.passes.pipeline 'ir.direct)
+			(require 'ir.direct-pipeline)
 			(reset! *ir-direct-counts* {:direct 0 :fallback 0})
+			(def __orig-ir-direct-threshold__ *ir-direct-threshold*)
+			(set! *ir-direct-threshold* 0)
 			(set! *ir-direct* true)
 			(def ^:private __orig-test-deftest__ @#'test/deftest)
 			(in-ns 'test)
@@ -133,6 +135,7 @@ func TestClojureTestSuite(t *testing.T) {
 			reset := compiler.NewCompiler(bootstrapConsts, coreNS)
 			if _, _, err := reset.CompileMultiple(strings.NewReader(`
 				(set! *ir-direct* false)
+				(set! *ir-direct-threshold* __orig-ir-direct-threshold__)
 				(alter-var-root #'test/deftest (constantly __orig-test-deftest__))
 			`)); err != nil {
 				t.Errorf("failed to reset *ir-direct* / test/deftest — later tests in this package "+

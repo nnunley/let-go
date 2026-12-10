@@ -1,0 +1,50 @@
+;; Lightweight compile frontend for *ir-direct*:
+;; expand -> ir.build -> ir.passes.legalize -> ir.direct/make-invoker.
+;; Avoids loading ir.passes.pipeline and the heavy AOT optimizer stack.
+
+(ns ir.direct-pipeline
+  (:require
+   [ir.build]
+   [ir.direct :as direct]
+   [ir.expand :as expand]
+   [ir.passes.legalize :refer [legalize-fn!]]))
+
+(defn- unwrap-name [raw-name]
+  (if (and (seq? raw-name) (= 'with-meta (first raw-name)))
+    (second raw-name)
+    raw-name))
+
+(defn- compile-form* [form]
+  (let [name-sym   (unwrap-name (nth form 1))
+        tail       (drop 2 form)
+        tail       (if (string? (first tail)) (next tail) tail)
+        tail       (if (map? (first tail)) (next tail) tail)
+        first-form (first tail)
+        body-tail  (rest tail)]
+    (if (or (vector? first-form)
+            (ir.build/return-hinted-arity-vector? first-form))
+      (let [init-locals (expand/collect-binding-syms first-form #{})
+            body-forms  (map (fn [b] (expand/expand-all-with-locals b init-locals))
+                             body-tail)
+            expanded    (apply list 'defn name-sym first-form body-forms)
+            built       (ir.build/build-fn expanded)]
+        (legalize-fn! built)
+        (direct/make-invoker built))
+      (let [arities (cons first-form body-tail)
+            fn-vals (mapv (fn [arity-form]
+                            (let [args-vec    (first arity-form)
+                                  init-locals (expand/collect-binding-syms args-vec #{})
+                                  body-forms  (map (fn [b] (expand/expand-all-with-locals b init-locals))
+                                                   (rest arity-form))
+                                  expanded    (apply list 'defn name-sym args-vec body-forms)
+                                  built       (ir.build/build-fn expanded)]
+                              (legalize-fn! built)
+                              (direct/make-invoker built)))
+                          arities)]
+        (make-multi-arity (apply list fn-vals))))))
+
+(defn compile-form [form & caller-ns]
+  (if (seq caller-ns)
+    (binding [*ns* (first caller-ns)]
+      (compile-form* form))
+    (compile-form* form)))

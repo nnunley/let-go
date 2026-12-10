@@ -9,8 +9,7 @@
 
 (ns ir.direct
   (:require
-   [ir.data]
-   [ir.ops :as ops]))
+   [ir.data]))
 
 ;; Accessors inlined from ir.data on purpose so direct execution stays
 ;; intra-ns and direct-callable under gogen_ir.
@@ -25,19 +24,14 @@
   "Runaway guard — bounds branch/call steps per invocation."
   1000000000)
 
-(def ^:private legacy-value-ops
-  "Value ops direct executes natively in run-flat / exec-rare!, complementing
-   catalog-reified ops in ops/eval-reified-ops."
-  #{:add :sub :mul :lt :gt :lte :gte :eq :div :quot :rem :mod
+(def value-ops
+  "Every op this evaluator can compute a value for."
+  #{:const :add :sub :mul :lt :gt :lte :gte :eq :div :quot :rem :mod
     :bit-and :bit-or :bit-xor :bit-and-not :bit-shift-left
     :bit-shift-right :unsigned-bit-shift-right
     :inc :dec :not :bit-not
     :load-arg :load-var :block-arg :load-closed
     :call :set-var :def :make-closure :push-closed :try})
-
-(def value-ops
-  "Every op this evaluator can compute a value for."
-  (into ops/eval-reified-ops legacy-value-ops))
 
 (defn unsupported-ops
   "Every op in f this evaluator cannot handle, as a set. Empty = runnable."
@@ -876,6 +870,31 @@
        :count-call-nids count-call-nids
        :self-int-calls self-int-calls})))
 
+(defn- const-branch-target
+  "When a :branch-if tests a :const inst, return the sole taken BranchTarget;
+   otherwise return nil."
+  [f term]
+  (when (and (= :branch-if (d-op term f)) (seq (d-refs term f)))
+    (let [r0 (nth (d-refs term f) 0)]
+      (when (= :const (d-op r0 f))
+        (let [aux (d-aux term f)
+              v   (d-aux r0 f)]
+          (if (and (not (nil? v)) (not= v false))
+            (ir/cond-target-true aux)
+            (ir/cond-target-false aux)))))))
+
+(defn- active-branch-targets
+  "Live successor BranchTargets of terminator `term`, folding constant :branch-if."
+  [f term]
+  (let [top (d-op term f)
+        aux (d-aux term f)]
+    (cond
+      (= top :branch) [aux]
+      (= top :branch-if) (if-let [bt (const-branch-target f term)]
+                           [bt]
+                           [(ir/cond-target-true aux) (ir/cond-target-false aux)])
+      :else [])))
+
 (defn- reachable-ordered-blocks
   "Order blocks reachable from entry in RPO-like DFS order so loops stay contiguous
    and dead blocks from optimization passes are omitted."
@@ -885,18 +904,11 @@
         order   (atom [entry])]
     (loop [stack [entry]]
       (when (seq stack)
-        (let [bid  (peek stack)
-              st   (pop stack)
-              term (d-bterm bid f)
+        (let [bid   (peek stack)
+              st    (pop stack)
+              term  (d-bterm bid f)
               succs (if term
-                      (let [top (d-op term f) aux (d-aux term f)]
-                        (cond
-                          (= top :branch)
-                          [(ir/branch-target-target aux)]
-                          (= top :branch-if)
-                          [(ir/branch-target-target (ir/cond-target-true aux))
-                           (ir/branch-target-target (ir/cond-target-false aux))]
-                          :else []))
+                      (mapv ir/branch-target-target (active-branch-targets f term))
                       [])]
           (let [next-stack (reduce (fn [stk s]
                                      (if (contains? @visited s)
@@ -929,19 +941,12 @@
                 (doseq [r (d-refs nid f)]
                   (swap! counts update r (fn [c] (inc (or c 0)))))))
             (when-let [term (d-bterm bid f)]
-              (doseq [r (d-refs term f)]
-                (swap! counts update r (fn [c] (inc (or c 0)))))
-              (let [top (d-op term f) aux (d-aux term f)]
-                (cond
-                  (= top :branch)
-                  (doseq [a (ir/branch-target-args aux)]
-                    (swap! counts update a (fn [c] (inc (or c 0)))))
-                  (= top :branch-if)
-                  (do
-                    (doseq [a (ir/branch-target-args (ir/cond-target-true aux))]
-                      (swap! counts update a (fn [c] (inc (or c 0)))))
-                    (doseq [a (ir/branch-target-args (ir/cond-target-false aux))]
-                      (swap! counts update a (fn [c] (inc (or c 0))))))))))
+              (when-not (const-branch-target f term)
+                (doseq [r (d-refs term f)]
+                  (swap! counts update r (fn [c] (inc (or c 0))))))
+              (doseq [bt (active-branch-targets f term)]
+                (doseq [a (ir/branch-target-args bt)]
+                  (swap! counts update a (fn [c] (inc (or c 0))))))))
           @counts)
         fused-cmps
         (let [m (atom {})]
@@ -1046,13 +1051,14 @@
 
                   (= top :branch-if)
                   (do
-                    (if-let [imm-spec (get fused-cmp-imm bid)]
-                      (bump (nth imm-spec 0))
-                      (if-let [cnid (get fused-cmps bid)]
-                        (doseq [r (d-refs cnid f)] (bump r))
-                        (doseq [r (d-refs term f)] (bump r))))
-                    (doseq [a (ir/branch-target-args (ir/cond-target-true aux))] (bump a))
-                    (doseq [a (ir/branch-target-args (ir/cond-target-false aux))] (bump a)))
+                    (when-not (const-branch-target f term)
+                      (if-let [imm-spec (get fused-cmp-imm bid)]
+                        (bump (nth imm-spec 0))
+                        (if-let [cnid (get fused-cmps bid)]
+                          (doseq [r (d-refs cnid f)] (bump r))
+                          (doseq [r (d-refs term f)] (bump r)))))
+                    (doseq [bt (active-branch-targets f term)]
+                      (doseq [a (ir/branch-target-args bt)] (bump a))))
 
                   :else
                   (doseq [r (d-refs term f)] (bump r))))))
@@ -1191,17 +1197,9 @@
                                  (not (contains? dead-folded nid)))))
         block-succs     (fn [bid]
                           (when-let [term (d-bterm bid f)]
-                            (let [top (d-op term f) aux (d-aux term f)]
-                              (cond
-                                (= top :branch) [(ir/branch-target-target aux)]
-                                (= top :branch-if) [(ir/branch-target-target (ir/cond-target-true aux))
-                                                    (ir/branch-target-target (ir/cond-target-false aux))]
-                                :else []))))
+                            (mapv ir/branch-target-target (active-branch-targets f term))))
         edge-pairs-of   (fn [bid term]
-                          (let [top (d-op term f) aux (d-aux term f)
-                                bts (cond (= top :branch) [aux]
-                                          (= top :branch-if) [(ir/cond-target-true aux) (ir/cond-target-false aux)]
-                                          :else [])]
+                          (let [bts (active-branch-targets f term)]
                             (reduce (fn [acc bt]
                                       (let [tgt    (ir/branch-target-target bt)
                                             params (d-bparams tgt f)
@@ -1236,11 +1234,12 @@
                         (swap! s conj (nth pa 1)))
                       (cond
                         (= top :branch-if)
-                        (if-let [imm-spec (get fused-cmp-imm bid)]
-                          (swap! s conj (nth imm-spec 0))
-                          (if-let [cnid (get fused-cmps bid)]
-                            (doseq [r (d-refs cnid f)] (swap! s conj r))
-                            (doseq [r (d-refs term f)] (swap! s conj r))))
+                        (when-not (const-branch-target f term)
+                          (if-let [imm-spec (get fused-cmp-imm bid)]
+                            (swap! s conj (nth imm-spec 0))
+                            (if-let [cnid (get fused-cmps bid)]
+                              (doseq [r (d-refs cnid f)] (swap! s conj r))
+                              (doseq [r (d-refs term f)] (swap! s conj r)))))
                         :else
                         (doseq [r (d-refs term f)] (swap! s conj r)))))
                   @s)
@@ -1448,13 +1447,16 @@
     (var? v)                               [:var v]
     :else                                  nil))
 
+(def ^:private core-count-var (resolve 'clojure.core/count))
+(def ^:private core-nth-var (resolve 'clojure.core/nth))
+
 (defn compile-ir-fn
   "Compile IR function `f` into a FlatCode artifact with coalesced registers."
   [f int-args?]
   (let [arity          (ir/fn-arity f)
         ninsts         (ir/inst-count f)
-        count-var      (resolve 'clojure.core/count)
-        nth-var        (resolve 'clojure.core/nth)
+        count-var      core-count-var
+        nth-var        core-nth-var
         self-var       (resolve (symbol (ir/fn-name f)))
         routes         (compute-int-routes f int-args? count-var self-var)
         int-nids       (:int-nids routes)
@@ -1594,8 +1596,8 @@
                   (cond
                     (= op :const)
                     (if (int-routed? nid)
-                      (emit! OP_CONST_I dst (add-iconst! (ops/eval-op :const nil nil (nth (:insts @f) nid) nid)) 0)
-                      (let [cv (ops/eval-op :const nil nil (nth (:insts @f) nid) nid)]
+                      (emit! OP_CONST_I dst (add-iconst! (d-aux nid f)) 0)
+                      (let [cv (d-aux nid f)]
                         (reset! v-used? true)
                         (if (template? cv)
                           (let [ct (precompile-template cv)]
@@ -1776,39 +1778,45 @@
                 (emit-jmp! OP_JMP 0 0 [:block tgt])))
 
             (= top :branch-if)
-            (let [tt            (ir/cond-target-true taux)
-                  et            (ir/cond-target-false taux)
-                  tt-tgt        (ir/branch-target-target tt)
-                  et-tgt        (ir/branch-target-target et)
-                  tt-moves      (edge-move-pairs tt)
-                  et-moves      (edge-move-pairs et)
-                  has-et-tramp? (not (empty? et-moves))
-                  et-lbl        (if has-et-tramp?
-                                  (let [tid (swap! tramp-seq inc)]
-                                    [:tramp tid])
-                                  [:block et-tgt])]
-              (if-let [imm-spec (get fused-cmp-imm bid)]
-                (emit-jmp! OP_LT_I_IMM_JGE
-                           (reg-of (nth imm-spec 0))
-                           (nth imm-spec 2)
-                           et-lbl)
-                (if fused-cmp-nid
-                  (let [cop (d-op fused-cmp-nid f)
-                        crs (d-refs fused-cmp-nid f)]
-                    (emit-jmp! (get fusable-cmp-opcodes cop)
-                               (reg-of (nth crs 0))
-                               (reg-of (nth crs 1))
-                               et-lbl))
-                  (let [cs (box-to-slot! (nth trefs 0) 0)]
-                    (emit-jmp! OP_BR_FALSE cs 0 et-lbl))))
-              (emit-moves! tt-moves)
-              (when (or has-et-tramp? (not= tt-tgt next-bid))
-                (emit-jmp! OP_JMP 0 0 [:block tt-tgt]))
-              (when has-et-tramp?
-                (mark-label! et-lbl)
-                (emit-moves! et-moves)
-                (when (not= et-tgt next-bid)
-                  (emit-jmp! OP_JMP 0 0 [:block et-tgt]))))
+            (if-let [bt (const-branch-target f term)]
+              (let [moves (edge-move-pairs bt)
+                    tgt   (ir/branch-target-target bt)]
+                (emit-moves! moves)
+                (when (not= tgt next-bid)
+                  (emit-jmp! OP_JMP 0 0 [:block tgt])))
+              (let [tt            (ir/cond-target-true taux)
+                    et            (ir/cond-target-false taux)
+                    tt-tgt        (ir/branch-target-target tt)
+                    et-tgt        (ir/branch-target-target et)
+                    tt-moves      (edge-move-pairs tt)
+                    et-moves      (edge-move-pairs et)
+                    has-et-tramp? (not (empty? et-moves))
+                    et-lbl        (if has-et-tramp?
+                                    (let [tid (swap! tramp-seq inc)]
+                                      [:tramp tid])
+                                    [:block et-tgt])]
+                (if-let [imm-spec (get fused-cmp-imm bid)]
+                  (emit-jmp! OP_LT_I_IMM_JGE
+                             (reg-of (nth imm-spec 0))
+                             (nth imm-spec 2)
+                             et-lbl)
+                  (if fused-cmp-nid
+                    (let [cop (d-op fused-cmp-nid f)
+                          crs (d-refs fused-cmp-nid f)]
+                      (emit-jmp! (get fusable-cmp-opcodes cop)
+                                 (reg-of (nth crs 0))
+                                 (reg-of (nth crs 1))
+                                 et-lbl))
+                    (let [cs (box-to-slot! (nth trefs 0) 0)]
+                      (emit-jmp! OP_BR_FALSE cs 0 et-lbl))))
+                (emit-moves! tt-moves)
+                (when (or has-et-tramp? (not= tt-tgt next-bid))
+                  (emit-jmp! OP_JMP 0 0 [:block tt-tgt]))
+                (when has-et-tramp?
+                  (mark-label! et-lbl)
+                  (emit-moves! et-moves)
+                  (when (not= et-tgt next-bid)
+                    (emit-jmp! OP_JMP 0 0 [:block et-tgt])))))
 
             (or (= top :recur-fn) (= top :tail-call))
             (let [pairs (loop [i 0 acc []]
@@ -2169,94 +2177,118 @@
       :else    (fn [] (run-fc-0 fc caps)))))
 
 (defn- arity-checked-1 [int-fc boxed-fc caps]
-  (let [lk (. int-fc leaf-kind)]
-    (cond
-      (= lk 1)
-      (fn [x0]
-        (if (int? x0)
-          (run-fc-leaf8-dag int-fc x0 0 0)
-          (run-fc-1v boxed-fc x0 caps)))
+  (if (nil? int-fc)
+    (fn [x0] (run-fc-1v boxed-fc x0 caps))
+    (let [lk (. int-fc leaf-kind)]
+      (cond
+        (= lk 1)
+        (fn [x0]
+          (if (int? x0)
+            (run-fc-leaf8-dag int-fc x0 0 0)
+            (run-fc-1v boxed-fc x0 caps)))
 
-      (= lk 2)
-      (fn [x0]
-        (if (int? x0)
-          (run-fc-leaf8-loop int-fc x0 0 0 *max-steps*)
-          (run-fc-1v boxed-fc x0 caps)))
+        (= lk 2)
+        (fn [x0]
+          (if (int? x0)
+            (run-fc-leaf8-loop int-fc x0 0 0 *max-steps*)
+            (run-fc-1v boxed-fc x0 caps)))
 
-      (. int-fc has-self-call?)
-      (let [self-at (atom nil)
-            inv     (fn [x0]
-                      (if (int? x0)
-                        (run-fc-1i int-fc x0 caps @self-at)
-                        (run-fc-1v boxed-fc x0 caps)))]
-        (reset! self-at inv)
-        inv)
+        (. int-fc has-self-call?)
+        (let [self-at (atom nil)
+              inv     (fn [x0]
+                        (if (int? x0)
+                          (run-fc-1i int-fc x0 caps @self-at)
+                          (run-fc-1v boxed-fc x0 caps)))]
+          (reset! self-at inv)
+          inv)
 
-      :else
-      (fn [x0]
-        (if (int? x0)
-          (run-fc-1i int-fc x0 caps nil)
-          (run-fc-1v boxed-fc x0 caps))))))
+        :else
+        (fn [x0]
+          (if (int? x0)
+            (run-fc-1i int-fc x0 caps nil)
+            (run-fc-1v boxed-fc x0 caps)))))))
 
 (defn- arity-checked-2 [int-fc boxed-fc caps]
-  (let [lk (. int-fc leaf-kind)]
-    (cond
-      (= lk 1)
-      (fn [x0 x1]
-        (if (and (int? x0) (int? x1))
-          (run-fc-leaf8-dag int-fc x0 x1 0)
-          (run-fc-2vv boxed-fc x0 x1 caps)))
+  (if (nil? int-fc)
+    (fn [x0 x1] (run-fc-2vv boxed-fc x0 x1 caps))
+    (let [lk (. int-fc leaf-kind)]
+      (cond
+        (= lk 1)
+        (fn [x0 x1]
+          (if (and (int? x0) (int? x1))
+            (run-fc-leaf8-dag int-fc x0 x1 0)
+            (run-fc-2vv boxed-fc x0 x1 caps)))
 
-      (= lk 2)
-      (fn [x0 x1]
-        (if (and (int? x0) (int? x1))
-          (run-fc-leaf8-loop int-fc x0 x1 0 *max-steps*)
-          (run-fc-2vv boxed-fc x0 x1 caps)))
+        (= lk 2)
+        (fn [x0 x1]
+          (if (and (int? x0) (int? x1))
+            (run-fc-leaf8-loop int-fc x0 x1 0 *max-steps*)
+            (run-fc-2vv boxed-fc x0 x1 caps)))
 
-      (. int-fc has-self-call?)
-      (let [self-at (atom nil)
-            inv     (fn [x0 x1]
-                      (if (and (int? x0) (int? x1))
-                        (run-fc-2ii int-fc x0 x1 caps @self-at)
-                        (run-fc-2vv boxed-fc x0 x1 caps)))]
-        (reset! self-at inv)
-        inv)
+        (. int-fc has-self-call?)
+        (let [self-at (atom nil)
+              inv     (fn [x0 x1]
+                        (if (and (int? x0) (int? x1))
+                          (run-fc-2ii int-fc x0 x1 caps @self-at)
+                          (run-fc-2vv boxed-fc x0 x1 caps)))]
+          (reset! self-at inv)
+          inv)
 
-      :else
-      (fn [x0 x1]
-        (if (and (int? x0) (int? x1))
-          (run-fc-2ii int-fc x0 x1 caps nil)
-          (run-fc-2vv boxed-fc x0 x1 caps))))))
+        :else
+        (fn [x0 x1]
+          (if (and (int? x0) (int? x1))
+            (run-fc-2ii int-fc x0 x1 caps nil)
+            (run-fc-2vv boxed-fc x0 x1 caps)))))))
 
 (defn- arity-checked-3 [int-fc boxed-fc caps]
-  (let [lk (. int-fc leaf-kind)]
-    (cond
-      (= lk 1)
-      (fn [x0 x1 x2]
-        (if (and (int? x0) (int? x1) (int? x2))
-          (run-fc-leaf8-dag int-fc x0 x1 x2)
-          (run-fc-3vvv boxed-fc x0 x1 x2 caps)))
+  (if (nil? int-fc)
+    (fn [x0 x1 x2] (run-fc-3vvv boxed-fc x0 x1 x2 caps))
+    (let [lk (. int-fc leaf-kind)]
+      (cond
+        (= lk 1)
+        (fn [x0 x1 x2]
+          (if (and (int? x0) (int? x1) (int? x2))
+            (run-fc-leaf8-dag int-fc x0 x1 x2)
+            (run-fc-3vvv boxed-fc x0 x1 x2 caps)))
 
-      (= lk 2)
-      (fn [x0 x1 x2]
-        (if (and (int? x0) (int? x1) (int? x2))
-          (run-fc-leaf8-loop int-fc x0 x1 x2 *max-steps*)
-          (run-fc-3vvv boxed-fc x0 x1 x2 caps)))
+        (= lk 2)
+        (fn [x0 x1 x2]
+          (if (and (int? x0) (int? x1) (int? x2))
+            (run-fc-leaf8-loop int-fc x0 x1 x2 *max-steps*)
+            (run-fc-3vvv boxed-fc x0 x1 x2 caps)))
 
-      (. int-fc has-self-call?)
-      (let [self-at (atom nil)
-            inv     (fn [x0 x1 x2]
-                      (if (and (int? x0) (int? x1) (int? x2))
-                        (run-fc-3iii int-fc x0 x1 x2 caps @self-at)
-                        (run-fc-3vvv boxed-fc x0 x1 x2 caps)))]
-        (reset! self-at inv)
-        inv)
+        (. int-fc has-self-call?)
+        (let [self-at (atom nil)
+              inv     (fn [x0 x1 x2]
+                        (if (and (int? x0) (int? x1) (int? x2))
+                          (run-fc-3iii int-fc x0 x1 x2 caps @self-at)
+                          (run-fc-3vvv boxed-fc x0 x1 x2 caps)))]
+          (reset! self-at inv)
+          inv)
 
-      :else
-      (fn [x0 x1 x2]
-        (if (and (int? x0) (int? x1) (int? x2))
-          (run-fc-3iii int-fc x0 x1 x2 caps nil)
-          (run-fc-3vvv boxed-fc x0 x1 x2 caps))))))
+        :else
+        (fn [x0 x1 x2]
+          (if (and (int? x0) (int? x1) (int? x2))
+            (run-fc-3iii int-fc x0 x1 x2 caps nil)
+            (run-fc-3vvv boxed-fc x0 x1 x2 caps)))))))
+
+(defn- arg-int-candidate?
+  "True when f contains any int-specializable op, comparison, or nth call
+   that could benefit from unboxed int arguments. Functions without any
+   such op compile once as boxed-fc."
+  [f]
+  (let [ninsts (ir/inst-count f)]
+    (loop [nid 0]
+      (if (>= nid ninsts)
+        false
+        (let [op (d-op nid f)]
+          (if (or (contains? int-preserving-ops op)
+                  (contains? int-cmp-opcodes op)
+                  (and (= op :call)
+                       (= 3 (count (d-refs nid f)))
+                       (load-var-resolves-to? f (nth (d-refs nid f) 0) core-nth-var)))
+            true
+            (recur (inc nid))))))))
 
 (defn- precompile-ir-fn [f]
   (let [arity     (ir/fn-arity f)
@@ -2268,9 +2300,13 @@
        :boxed-fc (compile-ir-fn f false)}
 
       (and (not variadic?) (or (= fixed 1) (= fixed 2) (= fixed 3)))
-      {:kind :compiled-template :fixed fixed :variadic? false
-       :int-fc   (compile-ir-fn f true)
-       :boxed-fc (compile-ir-fn f false)}
+      (if (arg-int-candidate? f)
+        {:kind :compiled-template :fixed fixed :variadic? false
+         :int-fc   (compile-ir-fn f true)
+         :boxed-fc (compile-ir-fn f false)}
+        {:kind :compiled-template :fixed fixed :variadic? false
+         :int-fc   nil
+         :boxed-fc (compile-ir-fn f false)})
 
       :else
       {:kind :compiled-template :fixed fixed :variadic? variadic?
@@ -2302,13 +2338,22 @@
         (arity-checked-0 (:boxed-fc ct) caps)
 
         (and (not variadic?) (= fixed 1))
-        (arity-checked-1 (:int-fc ct) (:boxed-fc ct) caps)
+        (if-let [ifc (:int-fc ct)]
+          (arity-checked-1 ifc (:boxed-fc ct) caps)
+          (let [bfc (:boxed-fc ct)]
+            (fn [x0] (run-fc-1v bfc x0 caps))))
 
         (and (not variadic?) (= fixed 2))
-        (arity-checked-2 (:int-fc ct) (:boxed-fc ct) caps)
+        (if-let [ifc (:int-fc ct)]
+          (arity-checked-2 ifc (:boxed-fc ct) caps)
+          (let [bfc (:boxed-fc ct)]
+            (fn [x0 x1] (run-fc-2vv bfc x0 x1 caps))))
 
         (and (not variadic?) (= fixed 3))
-        (arity-checked-3 (:int-fc ct) (:boxed-fc ct) caps)
+        (if-let [ifc (:int-fc ct)]
+          (arity-checked-3 ifc (:boxed-fc ct) caps)
+          (let [bfc (:boxed-fc ct)]
+            (fn [x0 x1 x2] (run-fc-3vvv bfc x0 x1 x2 caps))))
 
         :else
         (let [fc    (:boxed-fc ct)

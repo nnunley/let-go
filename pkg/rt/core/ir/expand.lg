@@ -1,0 +1,249 @@
+;; Form macroexpansion with lexical-local shadowing for the IR frontends.
+
+(ns ir.expand
+  (:require
+   [ir.build]
+   [ir.forms :as forms]))
+
+;; Heads build.lg dispatches on natively. expand-all leaves these alone
+;; so user-level macros (cond, when, and, or, ->) get expanded while
+;; build-known shapes reach build-form as the special forms they are.
+(def ^:private build-known-heads
+  #{'let* 'if 'do 'quote 'loop* 'recur
+    '+ '- '* '< '<= '> '>= '=})
+
+(defn- expand-fully
+  "Macroexpand to fixed point — let-go's `macroexpand` is one-level
+   (Clojure's `macroexpand-1`); loop until the head stops changing."
+  [form]
+  (loop [f form]
+    (let [e (macroexpand f)]
+      (if (= e f) e (recur e)))))
+
+(defn collect-binding-syms
+  "Collect lexical symbol names introduced by a destructuring pattern `pat`
+   into the set `acc` so `expand-all-with-locals` knows which call heads are
+   local bindings shadowing global macros."
+  [pat acc]
+  (cond
+    (symbol? pat)
+    (if (= pat '&) acc (conj acc pat))
+
+    (and (seq? pat) (= 'with-meta (first pat)))
+    (collect-binding-syms (second pat) acc)
+
+    (vector? pat)
+    (reduce (fn [a p] (collect-binding-syms p a)) acc pat)
+
+    (map? pat)
+    (let [acc (if (symbol? (:as pat)) (conj acc (:as pat)) acc)
+          acc (reduce (fn [a k]
+                        (cond
+                          (keyword? k) (conj a (symbol (name k)))
+                          (symbol? k)  (conj a (symbol (name k)))
+                          :else a))
+                      acc
+                      (:keys pat))
+          acc (reduce (fn [a s] (conj a (symbol (str s)))) acc (:strs pat))
+          acc (reduce (fn [a s] (if (symbol? s) (conj a (symbol (name s))) a)) acc (:syms pat))]
+      (reduce (fn [a p] (collect-binding-syms p a))
+              acc
+              (keys (dissoc pat :keys :strs :syms :as :or))))
+
+    :else acc))
+
+(defn expand-all-with-locals [form locals]
+  ;; seq? not list? — macros frequently return Cons cells (from `cons`)
+  ;; which aren't list? but ARE seq?. Build-form will likewise need to
+  ;; accept seq? not list? if we want to feed it Cons-shaped output.
+  (-copy-form-source!
+    form
+    (cond
+      ;; The empty list () is a self-evaluating literal, NOT a call. Without this
+      ;; guard the seq branch reconstructs it as (nil), which the IR builder
+      ;; then lowers as a call to a nil head.
+      (and (seq? form) (empty? form))
+      form
+
+      ;; Quoted data is data, not code: macroexpansion must not descend into
+      ;; it. `quote` is a known head, so without this guard the seq branch
+      ;; below rebuilds it as (quote <expand-all datum>) and rewrites the
+      ;; datum's own collections — a quoted map or set came back out as a
+      ;; MapForm/SetForm record, which is a compiler-internal node with no
+      ;; constant representation, so the fn failed to lower entirely
+      ;; (":other | unsupported function body shape"). The guard at the
+      ;; `expand-fully` result below only covers quotes macros PRODUCE; this
+      ;; one covers quotes the source WRITES. Returning the form whole also
+      ;; fixes the older quiet corruption where a quoted '#{1 2} expanded to
+      ;; the list (hash-set 1 2) and silently stopped being a set.
+      (and (seq? form) (= 'quote (first form)))
+      form
+
+      (seq? form)
+      (let [head (first form)]
+        (cond
+          ;; let* / loop* introduce bindings sequentially; each init sees only
+          ;; earlier bindings, and body forms see all bindings.
+          (or (= head 'let*) (= head 'loop*))
+          (let [bindings (second form)
+                body     (nnext form)]
+            (if (vector? bindings)
+              (let [[new-binds body-loc]
+                    (loop [i 0 loc locals out []]
+                      (if (>= i (count bindings))
+                        [(with-meta out (meta bindings)) loc]
+                        (let [lhs (nth bindings i)
+                              rhs (when (< (inc i) (count bindings))
+                                    (nth bindings (inc i)))
+                              exp-rhs (expand-all-with-locals rhs loc)
+                              next-loc (collect-binding-syms lhs loc)]
+                          (recur (+ i 2) next-loc (-> out (conj lhs) (conj exp-rhs))))))]
+                (apply list head new-binds
+                       (doall (map (fn [b] (expand-all-with-locals b body-loc)) body))))
+              (apply list head (doall (map (fn [x] (expand-all-with-locals x locals)) (rest form))))))
+
+          ;; fn* adds optional fn-name + per-clause params before expanding each clause body.
+          (= head 'fn*)
+          (let [tail      (rest form)
+                has-name? (symbol? (first tail))
+                fn-name   (when has-name? (first tail))
+                rest-tl   (if has-name? (rest tail) tail)
+                base-loc  (if has-name? (conj locals fn-name) locals)
+                first-it  (first rest-tl)
+                expand-clause
+                (fn [clause]
+                  (let [params (first clause)
+                        c-loc  (collect-binding-syms params base-loc)]
+                    (apply list params
+                           (doall (map (fn [b] (expand-all-with-locals b c-loc))
+                                       (rest clause))))))]
+            (cond
+              (nil? first-it)
+              form
+
+              (or (vector? first-it)
+                  (ir.build/return-hinted-arity-vector? first-it))
+              (let [c-loc (collect-binding-syms first-it base-loc)
+                    ebody (doall (map (fn [b] (expand-all-with-locals b c-loc))
+                                      (rest rest-tl)))]
+                (if has-name?
+                  (apply list 'fn* fn-name first-it ebody)
+                  (apply list 'fn* first-it ebody)))
+
+              :else
+              (let [eclauses (doall (map expand-clause rest-tl))]
+                (if has-name?
+                  (apply list 'fn* fn-name eclauses)
+                  (apply list 'fn* eclauses)))))
+
+          ;; catch binds its exception symbol across the handler body.
+          (= head 'catch)
+          (let [parts  (vec (rest form))
+                first-s (nth parts 0 nil)
+                second-s (nth parts 1 nil)
+                typed? (and (>= (count parts) 2)
+                            (symbol? first-s)
+                            (symbol? second-s)
+                            (let [s (str first-s)]
+                              (or (some? (index-of s "."))
+                                  (some? (index-of s "/"))
+                                  (boolean (re-find #"^\p{Lu}" s)))))
+                bind-s (if typed? second-s first-s)
+                idx    (if typed? 2 1)
+                c-loc  (collect-binding-syms bind-s locals)
+                ebody  (doall (map (fn [b] (expand-all-with-locals b c-loc))
+                                   (drop idx parts)))]
+            (cond
+              typed? (apply list 'catch first-s bind-s ebody)
+              (>= (count parts) 1) (apply list 'catch bind-s ebody)
+              :else form))
+
+          ;; Known IR special heads and locally bound symbols must NOT be
+          ;; macroexpanded (e.g. `(let [amap {...}] (amap :x))`).
+          (or (contains? build-known-heads head)
+              (and (symbol? head) (contains? locals head)))
+          (apply list head (doall (map (fn [x] (expand-all-with-locals x locals))
+                                       (rest form))))
+
+          :else
+          (let [expanded (expand-fully form)]
+            (if (seq? expanded)
+              (if (empty? expanded)
+                expanded
+                (let [ehead (first expanded)]
+                  (cond
+                    (= 'quote ehead)
+                    expanded
+
+                    (or (= ehead 'let*) (= ehead 'loop*) (= ehead 'fn*) (= ehead 'catch))
+                    (expand-all-with-locals expanded locals)
+
+                    (and (symbol? ehead) (contains? locals ehead))
+                    (apply list ehead (doall (map (fn [x] (expand-all-with-locals x locals))
+                                                  (rest expanded))))
+
+                    ;; Expand the head too: in an immediately-invoked fn expression
+                    ;; ((fn [x] ...) args), the head is itself a form that must be
+                    ;; expanded (fn -> fn*). Leaving it raw makes the IR builder
+                    ;; misread the IIFE as a call and fail to resolve the inner
+                    ;; fn's body symbols. For a symbol head, expand-all is identity.
+                    :else
+                    (apply list (expand-all-with-locals ehead locals)
+                           (doall (map (fn [x] (expand-all-with-locals x locals))
+                                       (rest expanded)))))))
+              (expand-all-with-locals expanded locals)))))
+
+      ;; Rebuilt collections keep the source's metadata: a data-read
+      ;; ^{:a (+ 1 1)} [1] still carries it when ir.build reaches the value.
+      (vector? form)
+      (with-meta (vec (doall (map (fn [x] (expand-all-with-locals x locals)) form)))
+                 (meta form))
+      ;; let-go records are not map? values. Gate the compiler-only predicates
+      ;; behind the native record? check, then dispatch before generic maps.
+      (record? form)
+      (cond
+        (forms/set-form? form)
+        (with-meta (forms/->SetForm
+                     (mapv (fn [x] (expand-all-with-locals x locals))
+                           (forms/set-form-elements form)))
+                   (meta form))
+        (forms/map-form? form)
+        (with-meta (forms/->MapForm
+                     (mapv (fn [[k v]]
+                             [(expand-all-with-locals k locals)
+                              (expand-all-with-locals v locals)])
+                           (forms/map-form-entries form)))
+                   (meta form))
+        :else form)
+      ;; A sorted collection is a runtime value, never source text, so it has no
+      ;; separate child slots for MapForm/SetForm to preserve. Rebuilding it that
+      ;; way would hand back a hash collection with the ordering gone; (empty
+      ;; form) keeps the receiver's comparator, sorted-map-by included.
+      (and (map? form) (sorted? form))
+      (into (empty form)
+            (doall (map (fn [[k v]]
+                          [(expand-all-with-locals k locals)
+                           (expand-all-with-locals v locals)])
+                        form)))
+      (and (set? form) (sorted? form))
+      (into (empty form)
+            (doall (map (fn [x] (expand-all-with-locals x locals)) form)))
+      ;; Host map/set values cannot represent cardinality after non-injective
+      ;; macroexpansion. Move child slots into vector-backed compiler forms
+      ;; before recursively expanding them; the source's metadata moves with
+      ;; them.
+      (map? form)
+      (with-meta (forms/->MapForm
+                   (mapv (fn [[k v]]
+                           [(expand-all-with-locals k locals)
+                            (expand-all-with-locals v locals)])
+                         form))
+                 (meta form))
+      (set? form)
+      (with-meta (forms/->SetForm
+                   (mapv (fn [x] (expand-all-with-locals x locals)) (seq form)))
+                 (meta form))
+      :else form)))
+
+(defn expand-all [form]
+  (expand-all-with-locals form #{}))

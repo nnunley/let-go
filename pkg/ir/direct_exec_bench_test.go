@@ -67,7 +67,7 @@ var directExecModes = []struct {
 }{
 	{"bytecode", ""},
 	{"ir_compile", "*ir-compile* true"},
-	{"ir_direct", "*ir-direct* true"},
+	{"ir_direct", "*ir-direct* true *ir-direct-threshold* 0"},
 }
 
 // defineUnder compiles def under the given backend binding and returns the
@@ -160,12 +160,13 @@ func TestDirectExecModesDiffer(t *testing.T) {
 	c := compiler.NewCompiler(benchConsts, coreNS)
 	c.SetSource("direct-exec-census")
 	_, out, err := c.CompileMultiple(strings.NewReader(`
-       (require 'ir.passes.pipeline)
-       (require 'ir.direct)
+       (require 'ir.direct-pipeline)
        (reset-ir-direct-counts!)
+       (set! *ir-direct-threshold* 0)
        (set! *ir-direct* true)
        (defn census-probe [n] (if (< n 2) n (* n 2)))
        (set! *ir-direct* false)
+       (set! *ir-direct-threshold* 64)
        (deref *ir-direct-counts*)`))
 	if err != nil {
 		t.Fatalf("census: %v", err)
