@@ -7,7 +7,7 @@ set -euo pipefail
 #
 # The VM, ir-direct, and AOT legs run the IDENTICAL fixture (benchmark/aot/) —
 # bytecode runs through the plain binary, ir-direct compiles the fixture under
-# *ir-direct* true on a -tags gogen_ir binary, and AOT dispatches the same vars
+# *ir-direct* true on a -tags gogen_direct binary, and AOT dispatches the same vars
 # compiled natively to Go under lg_bench. babashka and Clojure run the plain
 # .clj scripts, which contain the same workloads.
 
@@ -71,7 +71,7 @@ cd "$PROJECT_DIR"
 go build -ldflags="-s -w" -o "$SCRIPT_DIR/letgo" .
 
 echo "Building let-go (ir-direct)..."
-go build -tags gogen_ir -ldflags="-s -w" -o "$SCRIPT_DIR/letgo-ir-direct" .
+go build -tags gogen_direct -ldflags="-s -w" -o "$SCRIPT_DIR/letgo-ir-direct" .
 
 echo "Building let-go (AOT)..."
 "$SCRIPT_DIR/letgo" "$SCRIPT_DIR/aot/build.lg" --out "benchmark/letgo-aot"
@@ -394,7 +394,7 @@ measured via \`/usr/bin/time -l\` (median of 3 runs).
 
 **let-go**, **let-go ir-direct**, and **let-go AOT** run the identical fixture (\`benchmark/aot/\`):
 - **let-go**: plain build executing bytecode on the VM.
-- **let-go ir-direct**: \`-tags gogen_ir\` build loading \`bench.<name>\` under \`*ir-direct* true\` via \`benchmark/aot/ir-direct-run.lg\`, running the pure-\`.lg\` IR-direct VM (whose own runtime is lowered to Go).
+- **let-go ir-direct**: \`-tags gogen_direct\` build loading \`bench.<name>\` under \`*ir-direct* true\` via \`benchmark/aot/ir-direct-run.lg\`, running the pure-\`.lg\` IR-direct VM (whose own runtime is lowered to Go).
 - **let-go AOT**: \`lg_bench\`-tagged build (produced by \`benchmark/aot/build.lg\`) dispatching \`(bench.<name>/run)\` directly to Go-lowered fixture code.
 
 Wall-clock includes binary startup and namespace load (plus \`ir.passes.pipeline\` / \`ir.direct\` load and compile time for \`let-go ir-direct\`). babashka and Clojure JVM run the plain \`.clj\` scripts, which contain the same workloads as the fixtures.
@@ -413,7 +413,7 @@ stay flat and hide it. The baseline is the fixed reference that makes it visible
 | | let-go | let-go ir-direct | let-go AOT | babashka | clojure JVM |
 |---|---|---|---|---|---|
 | **Version** | — | — | — | ${BB_VERSION:-—} | ${CLJ_VERSION:-—} |
-| **Platform** | Go bytecode VM | IR-direct VM (\`gogen_ir\`) | IR-lowered native Go | GraalVM native | JVM (HotSpot) |
+| **Platform** | Go bytecode VM | IR-direct VM (\`gogen_direct\`) | IR-lowered native Go | GraalVM native | JVM (HotSpot) |
 | **Binary/runtime size** | **$LETGO_SIZE** | $LETGO_IR_DIRECT_SIZE | $LETGO_AOT_SIZE | ${BB_SIZE:-—} | ${JDK_SIZE:-—} |
 
 ### Startup Time

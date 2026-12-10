@@ -96,6 +96,23 @@ func TestDirectExecEdgeCases(t *testing.T) {
 	if got, ok := v.(vm.Int); !ok || int64(got) != 1 {
 		t.Fatalf("d-tak(12 6 0) = %v (%T), want 1", v, v)
 	}
+
+	// 6. leaf-kind = 3 self-recursive runner (fib with OP_LTE_I_IMM_JGT + *max-steps* guard).
+	v = runLispExpr(t, `
+      (require 'ir.direct-pipeline)
+      (binding [*ir-direct* true *ir-direct-threshold* 0]
+        (eval (quote (defn d-leaf-fib [n]
+                       (if (<= n 1) n (+ (d-leaf-fib (- n 1)) (d-leaf-fib (- n 2))))))))
+      (let [res (d-leaf-fib 20)
+            tripped (try
+                      (binding [ir.direct/*max-steps* 10]
+                        (d-leaf-fib 20))
+                      false
+                      (catch ExceptionInfo _ true))]
+        [res tripped])`)
+	if v.String() != "[6765 true]" {
+		t.Fatalf("leaf-kind 3 fib = %v, want [6765 true]", v)
+	}
 }
 
 // TestDirectExecJankCompatRegressions covers the 4 correctness/perf buckets

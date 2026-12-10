@@ -1,12 +1,12 @@
 # Benchmarks
 
 Compares the let-go bytecode VM against let-go ir-direct (`*ir-direct*` with
-`-tags gogen_ir`), let-go AOT (the same code IR-lowered to native Go), babashka,
+`-tags gogen_direct`), let-go AOT (the same code IR-lowered to native Go), babashka,
 and Clojure JVM.
 
 The VM, ir-direct, and AOT legs run the **identical fixture** — only execution
 differs. The plain build executes bytecode; the ir-direct leg builds with
-`-tags gogen_ir` and compiles the fixture under `*ir-direct* true` via
+`-tags gogen_direct` and compiles the fixture under `*ir-direct* true` via
 `benchmark/aot/ir-direct-run.lg`; the AOT build carries the same namespaces
 lowered to native Go (via the self-hosted IR pipeline) and registered as
 overrides, so the same `(bench.<name>/run)` call lands in compiled Go.
@@ -38,7 +38,7 @@ bash benchmark/run.sh
 This:
 
 1. builds the plain let-go binary (`go build -ldflags="-s -w"`),
-2. builds the ir-direct binary (`go build -tags gogen_ir -ldflags="-s -w"`) and verifies every selected fixture compiles with `:fallback 0`,
+2. builds the ir-direct binary (`go build -tags gogen_direct -ldflags="-s -w"`) and verifies every selected fixture compiles with `:fallback 0`,
 3. builds the AOT binary — `benchmark/aot/build.lg` lowers every fixture in
    `benchmark/aot/src/bench/*.lg` to native Go, wires the lowered packages
    into one `lg_bench`-tagged build, and **fails if any fixture silently

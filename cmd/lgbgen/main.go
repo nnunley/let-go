@@ -1456,6 +1456,42 @@ func writeGogenWireup(pkgNames []string, codeDir string) {
 		}
 		fmt.Printf("  wrote %s (%d pkgs)\n", outPath, len(sorted))
 	}
+
+	// Lean wireup for -tags gogen_direct: links only core + the minimal ir.direct
+	// compile/exec runtime, omitting AOT optimizer and Go-lowering packages.
+	directSet := map[string]bool{
+		"core":               true,
+		"ir/build":           true,
+		"ir/direct":          true,
+		"ir/direct_pipeline": true,
+		"ir/expand":          true,
+		"ir/form_heads":      true,
+		"ir/forms":           true,
+		"ir/passes/legalize": true,
+	}
+	var directBlock strings.Builder
+	directCount := 0
+	for _, p := range sorted {
+		if directSet[p] {
+			fmt.Fprintf(&directBlock, "\t_ \"%s%s\"\n", importPrefix, p)
+			directCount++
+		}
+	}
+	var db strings.Builder
+	db.WriteString(goGeneratedBanner + "\n\n")
+	db.WriteString("//go:build gogen_direct && !gogen_ir\n\n")
+	db.WriteString("package main\n")
+	if directBlock.Len() > 0 {
+		db.WriteString("\nimport (\n")
+		db.WriteString(directBlock.String())
+		db.WriteString(")\n")
+	}
+	directOut := filepath.Join(codeDir, "lg_gogen_direct.go")
+	if err := writeGeneratedFile(directOut, []byte(db.String())); err != nil {
+		fmt.Fprintf(os.Stderr, "write %s: %v\n", directOut, err)
+		os.Exit(1)
+	}
+	fmt.Printf("  wrote %s (%d pkgs)\n", directOut, directCount)
 }
 
 // isDefnOnly returns true if form is a list beginning with defn or defn-

@@ -101,9 +101,13 @@
 (def ^:private OP_SUB_I_IMM    32)
 (def ^:private OP_MUL_I_IMM    33)
 (def ^:private OP_SELF_CALL3_II 34)
+(def ^:private OP_LTE_I_IMM_JGT  79)
 
 (def ^:private leaf-int-opcodes
-  #{0 1 2 3 4 5 6 7 8 9 10 11 12 18 31 32 33})
+  #{0 1 2 3 4 5 6 7 8 9 10 11 12 18 31 32 33 79})
+
+(def ^:private selfrec-int-opcodes
+  #{0 1 2 3 4 5 6 7 8 9 10 11 12 18 29 30 31 32 33 34 79})
 
 ;; Rare opcodes (exec-rare!)
 (def ^:private OP_QUOT_II      35)
@@ -157,7 +161,7 @@
                   (bit-or (bit-shift-left (bit-and b 65535) 24)
                           (bit-shift-left (bit-and c 65535) 40)))))
 
-(deftype FlatCode [^longs code ^longs iconsts ^objects consts ^long nvals ^long nivals ^long frame-stride ^long nargs int-args? has-self-call? ^long leaf-kind])
+(deftype FlatCode [^longs code ^longs iconsts ^objects consts ^long nvals ^long nivals ^long frame-stride ^long nargs int-args? has-self-call? ^long leaf-kind self-var])
 
 (deftype RegStack [^objects vals ^longs ivals ^longs frames])
 
@@ -499,7 +503,7 @@
               (let [callee (aget vals (+ base b))
                     c1a0   (aget ivals (+ base c))]
                 (if (= self-arity 1)
-                  (if (= callee self-fn)
+                  (if (identical? callee self-fn)
                     (let [nbase (+ base frame-stride)
                           nfp   (+ fp 3)]
                       (if (and (<= (+ nbase frame-stride) ivals-len)
@@ -524,7 +528,7 @@
                     flags  (bit-and (unsigned-bit-shift-right w1 24) 65535)
                     callee (aget vals (+ base b))]
                 (if (and (= self-arity 2) (= flags 3))
-                  (if (= callee self-fn)
+                  (if (identical? callee self-fn)
                     (let [nbase (+ base frame-stride)
                           nfp   (+ fp 3)]
                       (if (and (<= (+ nbase frame-stride) ivals-len)
@@ -576,7 +580,7 @@
           (do (when (> steps max-steps) (budget-exceeded!))
               (let [callee (deref (aget consts b))
                     sc1a0  (aget ivals (+ base c))]
-                (if (= callee self-fn)
+                (if (identical? callee self-fn)
                   (let [nbase (+ base frame-stride)
                         nfp   (+ fp 3)]
                     (if (and (<= (+ nbase frame-stride) ivals-len)
@@ -599,7 +603,7 @@
                     callee (deref (aget consts b))
                     sc2a0  (aget ivals (+ base c))
                     v1     (aget ivals (+ base sc2a1))]
-                (if (= callee self-fn)
+                (if (identical? callee self-fn)
                   (let [nbase (+ base frame-stride)
                         nfp   (+ fp 3)]
                     (if (and (<= (+ nbase frame-stride) ivals-len)
@@ -642,7 +646,7 @@
                     sc3a0  (aget ivals (+ base c))
                     v1     (aget ivals (+ base sc3a1))
                     v2     (aget ivals (+ base sc3a2))]
-                (if (= callee self-fn)
+                (if (identical? callee self-fn)
                   (let [nbase (+ base frame-stride)
                         nfp   (+ fp 3)]
                     (if (and (<= (+ nbase frame-stride) ivals-len)
@@ -658,6 +662,13 @@
                           (recur (+ pc 2) base fp (inc steps)))))
                   (do (aset ivals (+ base a) (callee sc3a0 v1 v2))
                       (recur (+ pc 2) base fp (inc steps))))))
+
+          ;; OP_LTE_I_IMM_JGT
+          (= op 79)
+          (do (when (> steps max-steps) (budget-exceeded!))
+              (if (<= (aget ivals (+ base a)) b)
+                (recur (inc pc) base fp (inc steps))
+                (recur c base fp (inc steps))))
 
           :else
           (do (exec-rare! op a b c base code iconsts consts vals ivals closed)
@@ -965,12 +976,14 @@
         fused-cmp-imm
         (let [m (atom {})]
           (doseq [[bid cnid] fused-cmps]
-            (when (= :lt (d-op cnid f))
-              (let [rs (d-refs cnid f)
-                    r0 (nth rs 0)
-                    r1 (nth rs 1)]
-                (when (const-u16? f r1)
-                  (swap! m assoc bid [r0 r1 (int (d-aux r1 f))])))))
+            (let [cop (d-op cnid f)]
+              (when (or (= :lt cop) (= :lte cop))
+                (let [rs (d-refs cnid f)
+                      r0 (nth rs 0)
+                      r1 (nth rs 1)]
+                  (when (const-u16? f r1)
+                    (swap! m assoc bid [r0 r1 (int (d-aux r1 f))
+                                        (if (= :lt cop) OP_LT_I_IMM_JGE OP_LTE_I_IMM_JGT)]))))))
           @m)
         fused-cmp-set (set (vals fused-cmps))
         inc-dec-ops
@@ -1796,7 +1809,7 @@
                                       [:tramp tid])
                                     [:block et-tgt])]
                 (if-let [imm-spec (get fused-cmp-imm bid)]
-                  (emit-jmp! OP_LT_I_IMM_JGE
+                  (emit-jmp! (nth imm-spec 3)
                              (reg-of (nth imm-spec 0))
                              (nth imm-spec 2)
                              et-lbl)
@@ -1876,15 +1889,32 @@
                   (when (<= pc i) (reset! has-back-edge? true))
                   (aset code-arr i (pack-inst op a b pc)))))
             (recur (inc i))))
-        (let [leaf-ok?  (and (= final-nvals 0)
-                             (<= nivals 8)
-                             (not has-self-call?)
-                             (every? (fn [ins] (contains? leaf-int-opcodes (nth ins 1))) raw-insns))
-              leaf-kind (cond
-                          (not leaf-ok?) 0
-                          (not @has-back-edge?) 1
-                          :else 2)]
-          (->FlatCode code-arr ic-arr c-arr final-nvals nivals frame-stride arity int-args? has-self-call? leaf-kind))))))
+        (let [leaf-ok?    (and (= final-nvals 0)
+                               (<= nivals 8)
+                               (not has-self-call?)
+                               (every? (fn [ins] (contains? leaf-int-opcodes (nth ins 1))) raw-insns))
+              selfrec-ok? (and (= final-nvals 0)
+                               has-self-call?
+                               (not (nil? self-var))
+                               (not (:dynamic (meta self-var)))
+                               (<= frame-stride 64)
+                               (not @has-back-edge?)
+                               (loop [i 0]
+                                 (if (>= i nwords)
+                                   true
+                                   (let [ins (nth raw-insns i)
+                                         op  (nth ins 1)]
+                                     (cond
+                                       (not (contains? selfrec-int-opcodes op)) false
+                                       (and (= op OP_RET) (not= (nth ins 3) 1)) false
+                                       (or (= op OP_SELF_CALL2_II) (= op OP_SELF_CALL3_II))
+                                       (recur (+ i 2))
+                                       :else (recur (inc i)))))))
+              leaf-kind   (cond
+                            leaf-ok?    (if (not @has-back-edge?) 1 2)
+                            selfrec-ok? 3
+                            :else       0)]
+          (->FlatCode code-arr ic-arr c-arr final-nvals nivals frame-stride arity int-args? has-self-call? leaf-kind self-var))))))
 
   ;; --- Invocation helpers & public entrypoints ---------------------------
 
@@ -2055,7 +2085,7 @@
           (= op 18)
           (recur c r0 r1 r2 r3 r4 r5 r6 r7)
 
-          (or (and (>= op 8) (<= op 12)) (= op 31))
+          (or (and (>= op 8) (<= op 12)) (= op 31) (= op 79))
           (let [va     (cond (= a 0) r0 (= a 1) r1 (= a 2) r2 (= a 3) r3
                              (= a 4) r4 (= a 5) r5 (= a 6) r6 :else r7)
                 vb     (cond (= b 0) r0 (= b 1) r1 (= b 2) r2 (= b 3) r3
@@ -2065,7 +2095,8 @@
                              (= op 10) (> va vb)
                              (= op 11) (>= va vb)
                              (= op 12) (= va vb)
-                             :else     (< va b))
+                             (= op 31) (< va b)
+                             :else     (<= va b))
                 npc    (if taken? (inc pc) c)]
             (recur npc r0 r1 r2 r3 r4 r5 r6 r7))
 
@@ -2114,20 +2145,24 @@
           (do (when (> steps max-steps) (budget-exceeded!))
               (recur c r0 r1 r2 r3 r4 r5 r6 r7 (inc steps)))
 
-          (or (and (>= op 8) (<= op 12)) (= op 31))
-          (do (when (> steps max-steps) (budget-exceeded!))
-              (let [va     (cond (= a 0) r0 (= a 1) r1 (= a 2) r2 (= a 3) r3
-                                 (= a 4) r4 (= a 5) r5 (= a 6) r6 :else r7)
-                    vb     (cond (= b 0) r0 (= b 1) r1 (= b 2) r2 (= b 3) r3
-                                 (= b 4) r4 (= b 5) r5 (= b 6) r6 :else r7)
-                    taken? (cond (= op 8)  (< va vb)
-                                 (= op 9)  (<= va vb)
-                                 (= op 10) (> va vb)
-                                 (= op 11) (>= va vb)
-                                 (= op 12) (= va vb)
-                                 :else     (< va b))
-                    npc    (if taken? (inc pc) c)]
-                (recur npc r0 r1 r2 r3 r4 r5 r6 r7 (inc steps))))
+          (or (and (>= op 8) (<= op 12)) (= op 31) (= op 79))
+          (let [va     (cond (= a 0) r0 (= a 1) r1 (= a 2) r2 (= a 3) r3
+                             (= a 4) r4 (= a 5) r5 (= a 6) r6 :else r7)
+                vb     (cond (= b 0) r0 (= b 1) r1 (= b 2) r2 (= b 3) r3
+                             (= b 4) r4 (= b 5) r5 (= b 6) r6 :else r7)
+                taken? (cond (= op 8)  (< va vb)
+                             (= op 9)  (<= va vb)
+                             (= op 10) (> va vb)
+                             (= op 11) (>= va vb)
+                             (= op 12) (= va vb)
+                             (= op 31) (< va b)
+                             :else     (<= va b))
+                npc    (if taken? (inc pc) c)
+                nsteps (if (and (not taken?) (<= c pc))
+                         (do (when (> steps max-steps) (budget-exceeded!))
+                             (inc steps))
+                         steps)]
+            (recur npc r0 r1 r2 r3 r4 r5 r6 r7 nsteps))
 
           :else
           (let [vb  (cond (= b 0) r0 (= b 1) r1 (= b 2) r2 (= b 3) r3
@@ -2154,6 +2189,199 @@
               (= a 6) (recur (inc pc) r0 r1 r2 r3 r4 r5 res r7 steps)
               :else   (recur (inc pc) r0 r1 r2 r3 r4 r5 r6 res steps))))))))
 
+(defn- run-selfrec-int
+  "Fast pooled runner for pure-int64 acyclic self-recursive fns (leaf-kind = 3)
+   with zero vals/consts accesses or var dereferences inside recursion."
+  [^longs code ^longs iconsts ^longs ivals ^longs frames
+   ^long frame-stride self-fn ^long max-steps]
+  (let [ivals-len  (alength ivals)
+        frames-len (alength frames)]
+    (loop [pc 0 base 0 fp 0 steps 0]
+      (let [w  (aget code pc)
+            op (bit-and w 255)
+            a  (bit-and (unsigned-bit-shift-right w 8) 65535)
+            b  (bit-and (unsigned-bit-shift-right w 24) 65535)
+            c  (bit-and (unsigned-bit-shift-right w 40) 65535)]
+        (cond
+          (= op 0)
+          (if (= fp 0)
+            (aget ivals (+ base a))
+            (let [fp'    (- fp 3)
+                  ret-pc (aget frames fp')
+                  cbase  (aget frames (inc fp'))
+                  dst    (aget frames (+ fp' 2))]
+              (aset ivals (+ cbase dst) (aget ivals (+ base a)))
+              (recur ret-pc cbase fp' steps)))
+
+          (= op 1)
+          (do (aset ivals (+ base a) (aget iconsts b))
+              (recur (inc pc) base fp steps))
+
+          (= op 2)
+          (do (aset ivals (+ base a) (+ (aget ivals (+ base b)) (aget ivals (+ base c))))
+              (recur (inc pc) base fp steps))
+
+          (= op 3)
+          (do (aset ivals (+ base a) (- (aget ivals (+ base b)) (aget ivals (+ base c))))
+              (recur (inc pc) base fp steps))
+
+          (= op 4)
+          (do (aset ivals (+ base a) (* (aget ivals (+ base b)) (aget ivals (+ base c))))
+              (recur (inc pc) base fp steps))
+
+          (= op 5)
+          (do (aset ivals (+ base a) (inc (aget ivals (+ base b))))
+              (recur (inc pc) base fp steps))
+
+          (= op 6)
+          (do (aset ivals (+ base a) (dec (aget ivals (+ base b))))
+              (recur (inc pc) base fp steps))
+
+          (= op 7)
+          (do (aset ivals (+ base a) (aget ivals (+ base b)))
+              (recur (inc pc) base fp steps))
+
+          (= op 8)
+          (if (< (aget ivals (+ base a)) (aget ivals (+ base b)))
+            (recur (inc pc) base fp steps)
+            (recur c base fp steps))
+
+          (= op 9)
+          (if (<= (aget ivals (+ base a)) (aget ivals (+ base b)))
+            (recur (inc pc) base fp steps)
+            (recur c base fp steps))
+
+          (= op 10)
+          (if (> (aget ivals (+ base a)) (aget ivals (+ base b)))
+            (recur (inc pc) base fp steps)
+            (recur c base fp steps))
+
+          (= op 11)
+          (if (>= (aget ivals (+ base a)) (aget ivals (+ base b)))
+            (recur (inc pc) base fp steps)
+            (recur c base fp steps))
+
+          (= op 12)
+          (if (= (aget ivals (+ base a)) (aget ivals (+ base b)))
+            (recur (inc pc) base fp steps)
+            (recur c base fp steps))
+
+          (= op 18)
+          (recur c base fp steps)
+
+          (= op 29)
+          (do (when (> steps max-steps) (budget-exceeded!))
+              (let [a0    (aget ivals (+ base c))
+                    nbase (+ base frame-stride)
+                    nfp   (+ fp 3)]
+                (if (and (<= (+ nbase frame-stride) ivals-len)
+                         (<= nfp frames-len))
+                  (do (aset frames fp (inc pc))
+                      (aset frames (inc fp) base)
+                      (aset frames (+ fp 2) a)
+                      (aset ivals nbase a0)
+                      (recur 0 nbase nfp (inc steps)))
+                  (do (aset ivals (+ base a) (self-fn a0))
+                      (recur (inc pc) base fp (inc steps))))))
+
+          (= op 30)
+          (do (when (> steps max-steps) (budget-exceeded!))
+              (let [w1    (aget code (inc pc))
+                    sa1   (bit-and (unsigned-bit-shift-right w1 8) 65535)
+                    a0    (aget ivals (+ base c))
+                    a1    (aget ivals (+ base sa1))
+                    nbase (+ base frame-stride)
+                    nfp   (+ fp 3)]
+                (if (and (<= (+ nbase frame-stride) ivals-len)
+                         (<= nfp frames-len))
+                  (do (aset frames fp (+ pc 2))
+                      (aset frames (inc fp) base)
+                      (aset frames (+ fp 2) a)
+                      (aset ivals nbase a0)
+                      (aset ivals (inc nbase) a1)
+                      (recur 0 nbase nfp (inc steps)))
+                  (do (aset ivals (+ base a) (self-fn a0 a1))
+                      (recur (+ pc 2) base fp (inc steps))))))
+
+          (= op 31)
+          (if (< (aget ivals (+ base a)) b)
+            (recur (inc pc) base fp steps)
+            (recur c base fp steps))
+
+          (= op 32)
+          (do (aset ivals (+ base a) (- (aget ivals (+ base b)) c))
+              (recur (inc pc) base fp steps))
+
+          (= op 33)
+          (do (aset ivals (+ base a) (* (aget ivals (+ base b)) c))
+              (recur (inc pc) base fp steps))
+
+          (= op 34)
+          (do (when (> steps max-steps) (budget-exceeded!))
+              (let [w1    (aget code (inc pc))
+                    sa1   (bit-and (unsigned-bit-shift-right w1 8) 65535)
+                    sa2   (bit-and (unsigned-bit-shift-right w1 24) 65535)
+                    a0    (aget ivals (+ base c))
+                    a1    (aget ivals (+ base sa1))
+                    a2    (aget ivals (+ base sa2))
+                    nbase (+ base frame-stride)
+                    nfp   (+ fp 3)]
+                (if (and (<= (+ nbase frame-stride) ivals-len)
+                         (<= nfp frames-len))
+                  (do (aset frames fp (+ pc 2))
+                      (aset frames (inc fp) base)
+                      (aset frames (+ fp 2) a)
+                      (aset ivals nbase a0)
+                      (aset ivals (inc nbase) a1)
+                      (aset ivals (+ nbase 2) a2)
+                      (recur 0 nbase nfp (inc steps)))
+                  (do (aset ivals (+ base a) (self-fn a0 a1 a2))
+                      (recur (+ pc 2) base fp (inc steps))))))
+
+          (= op 79)
+          (if (<= (aget ivals (+ base a)) b)
+            (recur (inc pc) base fp steps)
+            (recur c base fp steps))
+
+          :else
+          (do (illegal-leaf-op! op) 0))))))
+
+(defn- run-fc-selfrec-1i-pooled [fc st ^long x0 self-fn]
+  (let [ivals (. st ivals)
+        _     (aset ivals 0 x0)
+        res   (run-selfrec-int (. fc code) (. fc iconsts) ivals (. st frames)
+                               (. fc frame-stride) self-fn *max-steps*)]
+    (checkin-stack! st)
+    res))
+
+(defn- run-fc-selfrec-1i [fc ^long x0 self-fn]
+  (run-fc-selfrec-1i-pooled fc (checkout-stack!) x0 self-fn))
+
+(defn- run-fc-selfrec-2ii-pooled [fc st ^long x0 ^long x1 self-fn]
+  (let [ivals (. st ivals)
+        _     (aset ivals 0 x0)
+        _     (aset ivals 1 x1)
+        res   (run-selfrec-int (. fc code) (. fc iconsts) ivals (. st frames)
+                               (. fc frame-stride) self-fn *max-steps*)]
+    (checkin-stack! st)
+    res))
+
+(defn- run-fc-selfrec-2ii [fc ^long x0 ^long x1 self-fn]
+  (run-fc-selfrec-2ii-pooled fc (checkout-stack!) x0 x1 self-fn))
+
+(defn- run-fc-selfrec-3iii-pooled [fc st ^long x0 ^long x1 ^long x2 self-fn]
+  (let [ivals (. st ivals)
+        _     (aset ivals 0 x0)
+        _     (aset ivals 1 x1)
+        _     (aset ivals 2 x2)
+        res   (run-selfrec-int (. fc code) (. fc iconsts) ivals (. st frames)
+                               (. fc frame-stride) self-fn *max-steps*)]
+    (checkin-stack! st)
+    res))
+
+(defn- run-fc-selfrec-3iii [fc ^long x0 ^long x1 ^long x2 self-fn]
+  (run-fc-selfrec-3iii-pooled fc (checkout-stack!) x0 x1 x2 self-fn))
+
 (defn eval-closed
   "Execute IR function f against args with captured environment `closed`."
   [f args closed]
@@ -2177,100 +2405,133 @@
       :else    (fn [] (run-fc-0 fc caps)))))
 
 (defn- arity-checked-1 [int-fc boxed-fc caps]
-  (if (nil? int-fc)
-    (fn [x0] (run-fc-1v boxed-fc x0 caps))
-    (let [lk (. int-fc leaf-kind)]
-      (cond
-        (= lk 1)
-        (fn [x0]
-          (if (int? x0)
-            (run-fc-leaf8-dag int-fc x0 0 0)
-            (run-fc-1v boxed-fc x0 caps)))
+  (let [lk (. int-fc leaf-kind)]
+    (cond
+      (= lk 1)
+      (fn [x0]
+        (if (int? x0)
+          (run-fc-leaf8-dag int-fc x0 0 0)
+          (run-fc-1v boxed-fc x0 caps)))
 
-        (= lk 2)
-        (fn [x0]
-          (if (int? x0)
-            (run-fc-leaf8-loop int-fc x0 0 0 *max-steps*)
-            (run-fc-1v boxed-fc x0 caps)))
+      (= lk 2)
+      (fn [x0]
+        (if (int? x0)
+          (run-fc-leaf8-loop int-fc x0 0 0 *max-steps*)
+          (run-fc-1v boxed-fc x0 caps)))
 
-        (. int-fc has-self-call?)
-        (let [self-at (atom nil)
-              inv     (fn [x0]
-                        (if (int? x0)
-                          (run-fc-1i int-fc x0 caps @self-at)
-                          (run-fc-1v boxed-fc x0 caps)))]
-          (reset! self-at inv)
-          inv)
+      (= lk 3)
+      (let [svar    (. int-fc self-var)
+            self-at (atom nil)
+            inv     (fn [x0]
+                      (if (int? x0)
+                        (let [me @self-at]
+                          (if (identical? (deref svar) me)
+                            (run-fc-selfrec-1i int-fc x0 me)
+                            (run-fc-1i int-fc x0 caps me)))
+                        (run-fc-1v boxed-fc x0 caps)))]
+        (reset! self-at inv)
+        inv)
 
-        :else
-        (fn [x0]
-          (if (int? x0)
-            (run-fc-1i int-fc x0 caps nil)
-            (run-fc-1v boxed-fc x0 caps)))))))
+      (. int-fc has-self-call?)
+      (let [self-at (atom nil)
+            inv     (fn [x0]
+                      (if (int? x0)
+                        (run-fc-1i int-fc x0 caps @self-at)
+                        (run-fc-1v boxed-fc x0 caps)))]
+        (reset! self-at inv)
+        inv)
+
+      :else
+      (fn [x0]
+        (if (int? x0)
+          (run-fc-1i int-fc x0 caps nil)
+          (run-fc-1v boxed-fc x0 caps))))))
 
 (defn- arity-checked-2 [int-fc boxed-fc caps]
-  (if (nil? int-fc)
-    (fn [x0 x1] (run-fc-2vv boxed-fc x0 x1 caps))
-    (let [lk (. int-fc leaf-kind)]
-      (cond
-        (= lk 1)
-        (fn [x0 x1]
-          (if (and (int? x0) (int? x1))
-            (run-fc-leaf8-dag int-fc x0 x1 0)
-            (run-fc-2vv boxed-fc x0 x1 caps)))
+  (let [lk (. int-fc leaf-kind)]
+    (cond
+      (= lk 1)
+      (fn [x0 x1]
+        (if (and (int? x0) (int? x1))
+          (run-fc-leaf8-dag int-fc x0 x1 0)
+          (run-fc-2vv boxed-fc x0 x1 caps)))
 
-        (= lk 2)
-        (fn [x0 x1]
-          (if (and (int? x0) (int? x1))
-            (run-fc-leaf8-loop int-fc x0 x1 0 *max-steps*)
-            (run-fc-2vv boxed-fc x0 x1 caps)))
+      (= lk 2)
+      (fn [x0 x1]
+        (if (and (int? x0) (int? x1))
+          (run-fc-leaf8-loop int-fc x0 x1 0 *max-steps*)
+          (run-fc-2vv boxed-fc x0 x1 caps)))
 
-        (. int-fc has-self-call?)
-        (let [self-at (atom nil)
-              inv     (fn [x0 x1]
-                        (if (and (int? x0) (int? x1))
-                          (run-fc-2ii int-fc x0 x1 caps @self-at)
-                          (run-fc-2vv boxed-fc x0 x1 caps)))]
-          (reset! self-at inv)
-          inv)
+      (= lk 3)
+      (let [svar    (. int-fc self-var)
+            self-at (atom nil)
+            inv     (fn [x0 x1]
+                      (if (and (int? x0) (int? x1))
+                        (let [me @self-at]
+                          (if (identical? (deref svar) me)
+                            (run-fc-selfrec-2ii int-fc x0 x1 me)
+                            (run-fc-2ii int-fc x0 x1 caps me)))
+                        (run-fc-2vv boxed-fc x0 x1 caps)))]
+        (reset! self-at inv)
+        inv)
 
-        :else
-        (fn [x0 x1]
-          (if (and (int? x0) (int? x1))
-            (run-fc-2ii int-fc x0 x1 caps nil)
-            (run-fc-2vv boxed-fc x0 x1 caps)))))))
+      (. int-fc has-self-call?)
+      (let [self-at (atom nil)
+            inv     (fn [x0 x1]
+                      (if (and (int? x0) (int? x1))
+                        (run-fc-2ii int-fc x0 x1 caps @self-at)
+                        (run-fc-2vv boxed-fc x0 x1 caps)))]
+        (reset! self-at inv)
+        inv)
+
+      :else
+      (fn [x0 x1]
+        (if (and (int? x0) (int? x1))
+          (run-fc-2ii int-fc x0 x1 caps nil)
+          (run-fc-2vv boxed-fc x0 x1 caps))))))
 
 (defn- arity-checked-3 [int-fc boxed-fc caps]
-  (if (nil? int-fc)
-    (fn [x0 x1 x2] (run-fc-3vvv boxed-fc x0 x1 x2 caps))
-    (let [lk (. int-fc leaf-kind)]
-      (cond
-        (= lk 1)
-        (fn [x0 x1 x2]
-          (if (and (int? x0) (int? x1) (int? x2))
-            (run-fc-leaf8-dag int-fc x0 x1 x2)
-            (run-fc-3vvv boxed-fc x0 x1 x2 caps)))
+  (let [lk (. int-fc leaf-kind)]
+    (cond
+      (= lk 1)
+      (fn [x0 x1 x2]
+        (if (and (int? x0) (int? x1) (int? x2))
+          (run-fc-leaf8-dag int-fc x0 x1 x2)
+          (run-fc-3vvv boxed-fc x0 x1 x2 caps)))
 
-        (= lk 2)
-        (fn [x0 x1 x2]
-          (if (and (int? x0) (int? x1) (int? x2))
-            (run-fc-leaf8-loop int-fc x0 x1 x2 *max-steps*)
-            (run-fc-3vvv boxed-fc x0 x1 x2 caps)))
+      (= lk 2)
+      (fn [x0 x1 x2]
+        (if (and (int? x0) (int? x1) (int? x2))
+          (run-fc-leaf8-loop int-fc x0 x1 x2 *max-steps*)
+          (run-fc-3vvv boxed-fc x0 x1 x2 caps)))
 
-        (. int-fc has-self-call?)
-        (let [self-at (atom nil)
-              inv     (fn [x0 x1 x2]
-                        (if (and (int? x0) (int? x1) (int? x2))
-                          (run-fc-3iii int-fc x0 x1 x2 caps @self-at)
-                          (run-fc-3vvv boxed-fc x0 x1 x2 caps)))]
-          (reset! self-at inv)
-          inv)
+      (= lk 3)
+      (let [svar    (. int-fc self-var)
+            self-at (atom nil)
+            inv     (fn [x0 x1 x2]
+                      (if (and (int? x0) (int? x1) (int? x2))
+                        (let [me @self-at]
+                          (if (identical? (deref svar) me)
+                            (run-fc-selfrec-3iii int-fc x0 x1 x2 me)
+                            (run-fc-3iii int-fc x0 x1 x2 caps me)))
+                        (run-fc-3vvv boxed-fc x0 x1 x2 caps)))]
+        (reset! self-at inv)
+        inv)
 
-        :else
-        (fn [x0 x1 x2]
-          (if (and (int? x0) (int? x1) (int? x2))
-            (run-fc-3iii int-fc x0 x1 x2 caps nil)
-            (run-fc-3vvv boxed-fc x0 x1 x2 caps)))))))
+      (. int-fc has-self-call?)
+      (let [self-at (atom nil)
+            inv     (fn [x0 x1 x2]
+                      (if (and (int? x0) (int? x1) (int? x2))
+                        (run-fc-3iii int-fc x0 x1 x2 caps @self-at)
+                        (run-fc-3vvv boxed-fc x0 x1 x2 caps)))]
+        (reset! self-at inv)
+        inv)
+
+      :else
+      (fn [x0 x1 x2]
+        (if (and (int? x0) (int? x1) (int? x2))
+          (run-fc-3iii int-fc x0 x1 x2 caps nil)
+          (run-fc-3vvv boxed-fc x0 x1 x2 caps))))))
 
 (defn- arg-int-candidate?
   "True when f contains any int-specializable op, comparison, or nth call
